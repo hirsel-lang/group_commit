@@ -301,13 +301,7 @@ pub fn make_refuse_vote[H, S, O](
     order: types.PrepareOrder,
     reason: types.AbortReason,
 ) -> types.ControlMessage noalloc {
-    VoteRefuse(
-        group_id: o.group_id,
-        owner: o.owner_id,
-        attempt: order.attempt,
-        target_digest: order.target_digest,
-        reason: reason,
-    )
+    types.mint_vote_refuse(o.group_id, o.owner_id, order.attempt, order.target_digest, reason)
 }
 
 fn causes_has_capacity(causes: Causes) -> bool noalloc {
@@ -622,86 +616,44 @@ pub fn settle_and_migrate[H, S, O](
         Error(_) => {
             return Error(MigrationFailed(
                 Capacity,
-                VoteRefuse(
-                    group_id: gid,
-                    owner: owner_id,
-                    attempt: attempt,
-                    target_digest: target_digest,
-                    reason: CapacityRefused,
-                ),
+                types.mint_vote_refuse(gid, owner_id, attempt, target_digest, CapacityRefused),
             ))
         },
         Ok(Error(_)) => {
             return Error(MigrationFailed(
                 Capacity,
-                VoteRefuse(
-                    group_id: gid,
-                    owner: owner_id,
-                    attempt: attempt,
-                    target_digest: target_digest,
-                    reason: CapacityRefused,
-                ),
+                types.mint_vote_refuse(gid, owner_id, attempt, target_digest, CapacityRefused),
             ))
         },
         Ok(Ok(Error(take causes))) => {
             if causes_has_capacity(causes) {
                 return Error(MigrationFailed(
                     Capacity,
-                    VoteRefuse(
-                        group_id: gid,
-                        owner: owner_id,
-                        attempt: attempt,
-                        target_digest: target_digest,
-                        reason: CapacityRefused,
-                    ),
+                    types.mint_vote_refuse(gid, owner_id, attempt, target_digest, CapacityRefused),
                 ))
             }
             return Error(MigrationFailed(
                 Faulted,
-                VoteRefuse(
-                    group_id: gid,
-                    owner: owner_id,
-                    attempt: attempt,
-                    target_digest: target_digest,
-                    reason: MigrationFailed,
-                ),
+                types.mint_vote_refuse(gid, owner_id, attempt, target_digest, MigrationFailed),
             ))
         },
         Ok(Ok(Ok(Error(_)))) => {
             return Error(MigrationFailed(
                 TimedOut,
-                VoteRefuse(
-                    group_id: gid,
-                    owner: owner_id,
-                    attempt: attempt,
-                    target_digest: target_digest,
-                    reason: MigrationFailed,
-                ),
+                types.mint_vote_refuse(gid, owner_id, attempt, target_digest, MigrationFailed),
             ))
         },
         Ok(Ok(Ok(Ok(Error(take msg))))) => {
             return Error(MigrationFailed(
                 Rejected(take msg),
-                VoteRefuse(
-                    group_id: gid,
-                    owner: owner_id,
-                    attempt: attempt,
-                    target_digest: target_digest,
-                    reason: MigrationFailed,
-                ),
+                types.mint_vote_refuse(gid, owner_id, attempt, target_digest, MigrationFailed),
             ))
         },
         Ok(Ok(Ok(Ok(Ok(take next))))) => next,
     }
     let _ = replace(mut o.migrated_state, Some(take migrated))
     o.stage = Ready
-    Ok(VoteReady(
-        group_id: gid,
-        owner: owner_id,
-        attempt: attempt,
-        target_digest: target_digest,
-        frozen_version: frozen_ver,
-    ))
+    Ok(types.mint_vote_ready(gid, owner_id, attempt, target_digest, frozen_ver))
 }
 
 // Phase 5 (Observe decision & resume):
@@ -711,10 +663,10 @@ pub fn settle_and_migrate[H, S, O](
 //   without any fallible activation, moves old handle/state to retired slot
 //   bound to `(attempt, decision_digest)`, advances the bound writer's
 //   generation floor and unseals staging for the new generation, and returns
-//   `AppliedCommit(gen, ReleaseAck(..., ResumedNew))`.
+//   `AppliedCommit(gen, ack)`.
 // - On `Aborted`: drops staged handle/state, preserves old handle/state/gen,
 //   unseals staging and reopens old intake, and returns
-//   `AppliedAbort(old_gen, ReleaseAck(..., KeptOld))`.
+//   `AppliedAbort(old_gen, ack)`.
 pub fn observe_decision[H, S, O](
     mut o: Owner[H, S, O],
 ) -> Result[types.DecisionObservation, types.OwnerError] {
@@ -765,12 +717,12 @@ pub fn observe_decision[H, S, O](
             writer.set_staging_closed(mut o.final_writer, false)
             Ok(AppliedCommit(
                 generation: o.generation,
-                ack: ReleaseAck(
-                    group_id: o.group_id,
-                    owner: o.owner_id,
-                    attempt: attempt,
-                    generation: o.generation,
-                    outcome: ResumedNew,
+                ack: types.mint_release_ack(
+                    o.group_id,
+                    o.owner_id,
+                    attempt,
+                    o.generation,
+                    ResumedNew,
                 ),
             ))
         },
@@ -782,22 +734,20 @@ pub fn observe_decision[H, S, O](
             writer.set_staging_closed(mut o.final_writer, false)
             Ok(AppliedAbort(
                 generation: o.generation,
-                ack: ReleaseAck(
-                    group_id: o.group_id,
-                    owner: o.owner_id,
-                    attempt: attempt,
-                    generation: o.generation,
-                    outcome: KeptOld,
-                ),
+                ack: types.mint_release_ack(o.group_id, o.owner_id, attempt, o.generation, KeptOld),
             ))
         },
     }
 }
 
-// Handle owner failure/loss (especially right after coordinator commit).
+// Handle owner failure/loss.
 // Drops live and staged handles/state, clears live tickets, seals writer
-// staging, transitions to `Stopped`, pins the committed generation floor so
-// recovery can never reopen an old version, and emits `StoppedPostCommit`.
+// staging, transitions to `Stopped`, and pins the committed generation floor
+// so recovery can never reopen an old version.
+// - If the coordinator decision is still `Pending`, emits an opaque refusal
+//   vote (`OwnerStopped`) rather than a premature release acknowledgement.
+// - If the coordinator has published `Committed` or `Aborted`, emits an opaque
+//   `StoppedPostCommit` release acknowledgement for that decision.
 pub fn mark_lost[H, S, O](mut o: Owner[H, S, O]) -> types.ControlMessage {
     let snap = posted.read(o.epoch_reader)
     let _ = replace(mut o.active_handle, None)
@@ -818,13 +768,30 @@ pub fn mark_lost[H, S, O](mut o: Owner[H, S, O]) -> types.ControlMessage {
     o.staged_attempt = None
     o.stopped_committed_gen = Some(required_gen)
     o.stage = Stopped
-    ReleaseAck(
-        group_id: o.group_id,
-        owner: o.owner_id,
-        attempt: attempt,
-        generation: required_gen,
-        outcome: StoppedPostCommit,
-    )
+    match snap.value.decision {
+        Pending => types.mint_vote_refuse(
+            o.group_id,
+            o.owner_id,
+            snap.value.attempt,
+            snap.value.target_digest,
+            OwnerStopped,
+        ),
+        Committed => types.mint_release_ack(
+            o.group_id,
+            o.owner_id,
+            attempt,
+            required_gen,
+            StoppedPostCommit,
+        ),
+        Aborted => types.mint_release_ack(
+            o.group_id,
+            o.owner_id,
+            attempt,
+            required_gen,
+            StoppedPostCommit,
+        ),
+        Idle => types.mint_release_ack(o.group_id, o.owner_id, 0, required_gen, StoppedPostCommit),
+    }
 }
 
 // Recover a `Stopped` owner.

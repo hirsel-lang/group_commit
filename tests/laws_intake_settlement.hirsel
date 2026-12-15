@@ -287,10 +287,12 @@ fn law_delayed_effect_after_dequeue_blocks_settlement_until_final_commit() -> Re
 
     // Settlement and migration freeze the final state (total=27, version=2).
     let vote = result.unwrap(owner.settle_and_migrate(mut o, support.migrate_to_v2))
-    match vote {
-        VoteReady(group_id: _, owner: 0, attempt: 1, target_digest: _, frozen_version: 2) => (),
-        _ => fail("expected VoteReady with frozen_version 2"),
+    match types.control_kind(vote) {
+        KindVoteReady => (),
+        _ => fail("expected KindVoteReady"),
     }
+    assert(types.control_owner(vote) == 0 && types.control_attempt(vote) == 1)
+    assert(types.control_frozen_version(vote) == Some(2))
     let _ = coordinator.apply_vote(mut coord, vote)
     match result.unwrap(owner.observe_decision(mut o)) {
         AppliedCommit(generation: 2, ack: ack) => {

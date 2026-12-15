@@ -1,9 +1,13 @@
-// Shared cross-unit metadata, bounds, control messages, digests and error types
-// for coordinated owner-local group replacement.
+// Shared cross-unit metadata, bounds, opaque control messages, digests and
+// error types for coordinated owner-local group replacement.
 //
-// Invariant: EpochSnapshot and ControlMessage carry identity, epoch and
-// compatibility metadata only. Code and CodeSlot handles are send-only and
-// never appear in any cross-unit snapshot.
+// Invariants:
+// - EpochSnapshot and ControlMessage carry identity, epoch and compatibility
+//   metadata only. Code and CodeSlot handles are send-only and never appear
+//   in any cross-unit snapshot.
+// - ControlMessage is `pub opaque`: votes and release acknowledgements can
+//   only be minted by `owner` lifecycle transitions after enforcing local
+//   settlement, decision observation, or terminal stop invariants.
 
 pub type ResourceBounds: key + shareable + cross {
     max_intake_queue: u64,
@@ -88,30 +92,171 @@ pub type PrepareOrder: key + shareable + cross {
     target_digest: Inline[u8, 32]
 }
 
-// Control messages sent by participating owners to the single coordinator over
-// a bounded cross-unit `conn` (or direct coordinator API).
-pub type ControlMessage: key + shareable + cross =
-    VoteReady(
+pub type ControlKind: key + shareable + cross = KindVoteReady | KindVoteRefuse | KindReleaseAck
+
+type ControlPayload: key + shareable + cross =
+    ReadyPayload(
         group_id: Inline[u8, 32],
         owner: u32,
         attempt: u64,
         target_digest: Inline[u8, 32],
         frozen_version: u64,
     )
-    | VoteRefuse(
+    | RefusePayload(
         group_id: Inline[u8, 32],
         owner: u32,
         attempt: u64,
         target_digest: Inline[u8, 32],
         reason: AbortReason,
     )
-    | ReleaseAck(
+    | ReleaseAckPayload(
         group_id: Inline[u8, 32],
         owner: u32,
         attempt: u64,
         generation: u64,
         outcome: ResumeOutcome,
     )
+
+// Opaque cross-unit control message minted exclusively by `owner` transitions
+// (`settle_and_migrate`, `make_refuse_vote`, `observe_decision`, `mark_lost`)
+// and consumed by `coordinator` over a bounded cross-unit `conn` or direct call.
+pub opaque type ControlMessage: key + shareable + cross {
+    payload: ControlPayload
+}
+
+pkg fn mint_vote_ready(
+    group_id: Inline[u8, 32],
+    owner: u32,
+    attempt: u64,
+    target_digest: Inline[u8, 32],
+    frozen_version: u64,
+) -> ControlMessage noalloc {
+    ControlMessage(
+        payload: ReadyPayload(
+            group_id: group_id,
+            owner: owner,
+            attempt: attempt,
+            target_digest: target_digest,
+            frozen_version: frozen_version,
+        ),
+    )
+}
+
+pkg fn mint_vote_refuse(
+    group_id: Inline[u8, 32],
+    owner: u32,
+    attempt: u64,
+    target_digest: Inline[u8, 32],
+    reason: AbortReason,
+) -> ControlMessage noalloc {
+    ControlMessage(
+        payload: RefusePayload(
+            group_id: group_id,
+            owner: owner,
+            attempt: attempt,
+            target_digest: target_digest,
+            reason: reason,
+        ),
+    )
+}
+
+pkg fn mint_release_ack(
+    group_id: Inline[u8, 32],
+    owner: u32,
+    attempt: u64,
+    generation: u64,
+    outcome: ResumeOutcome,
+) -> ControlMessage noalloc {
+    ControlMessage(
+        payload: ReleaseAckPayload(
+            group_id: group_id,
+            owner: owner,
+            attempt: attempt,
+            generation: generation,
+            outcome: outcome,
+        ),
+    )
+}
+
+pub fn control_kind(msg: ControlMessage) -> ControlKind noalloc {
+    match msg.payload {
+        ReadyPayload(group_id: _, owner: _, attempt: _, target_digest: _, frozen_version: _) => {
+            KindVoteReady
+        },
+        RefusePayload(group_id: _, owner: _, attempt: _, target_digest: _, reason: _) => {
+            KindVoteRefuse
+        },
+        ReleaseAckPayload(group_id: _, owner: _, attempt: _, generation: _, outcome: _) => {
+            KindReleaseAck
+        },
+    }
+}
+
+pub fn control_group_id(msg: ControlMessage) -> Inline[u8, 32] noalloc {
+    match msg.payload {
+        ReadyPayload(group_id: g, owner: _, attempt: _, target_digest: _, frozen_version: _) => g,
+        RefusePayload(group_id: g, owner: _, attempt: _, target_digest: _, reason: _) => g,
+        ReleaseAckPayload(group_id: g, owner: _, attempt: _, generation: _, outcome: _) => g,
+    }
+}
+
+pub fn control_owner(msg: ControlMessage) -> u32 noalloc {
+    match msg.payload {
+        ReadyPayload(group_id: _, owner: o, attempt: _, target_digest: _, frozen_version: _) => o,
+        RefusePayload(group_id: _, owner: o, attempt: _, target_digest: _, reason: _) => o,
+        ReleaseAckPayload(group_id: _, owner: o, attempt: _, generation: _, outcome: _) => o,
+    }
+}
+
+pub fn control_attempt(msg: ControlMessage) -> u64 noalloc {
+    match msg.payload {
+        ReadyPayload(group_id: _, owner: _, attempt: a, target_digest: _, frozen_version: _) => a,
+        RefusePayload(group_id: _, owner: _, attempt: a, target_digest: _, reason: _) => a,
+        ReleaseAckPayload(group_id: _, owner: _, attempt: a, generation: _, outcome: _) => a,
+    }
+}
+
+pub fn control_target_digest(msg: ControlMessage) -> Option[Inline[u8, 32]] noalloc {
+    match msg.payload {
+        ReadyPayload(group_id: _, owner: _, attempt: _, target_digest: d, frozen_version: _) => {
+            Some(d)
+        },
+        RefusePayload(group_id: _, owner: _, attempt: _, target_digest: d, reason: _) => Some(d),
+        ReleaseAckPayload(group_id: _, owner: _, attempt: _, generation: _, outcome: _) => None,
+    }
+}
+
+pub fn control_frozen_version(msg: ControlMessage) -> Option[u64] noalloc {
+    match msg.payload {
+        ReadyPayload(group_id: _, owner: _, attempt: _, target_digest: _, frozen_version: fv) => {
+            Some(fv)
+        },
+        _ => None,
+    }
+}
+
+pub fn control_abort_reason(msg: ControlMessage) -> Option[AbortReason] noalloc {
+    match msg.payload {
+        RefusePayload(group_id: _, owner: _, attempt: _, target_digest: _, reason: r) => Some(r),
+        _ => None,
+    }
+}
+
+pub fn control_generation(msg: ControlMessage) -> Option[u64] noalloc {
+    match msg.payload {
+        ReleaseAckPayload(group_id: _, owner: _, attempt: _, generation: g, outcome: _) => Some(g),
+        _ => None,
+    }
+}
+
+pub fn control_resume_outcome(msg: ControlMessage) -> Option[ResumeOutcome] noalloc {
+    match msg.payload {
+        ReleaseAckPayload(group_id: _, owner: _, attempt: _, generation: _, outcome: out) => {
+            Some(out)
+        },
+        _ => None,
+    }
+}
 
 pub type CoordError: key + shareable + cross =
     InvalidConfig(ConfigError)
@@ -221,7 +366,7 @@ pub fn stage_error_from_activate(err: code.ActivateError) -> StageError noalloc 
     }
 }
 
-// Map any pre-decision `StageError` into an `AbortReason` for `VoteRefuse`.
+// Map any pre-decision `StageError` into an `AbortReason` for refusal votes.
 pub fn abort_reason_from_stage(err: StageError) -> AbortReason noalloc {
     match err {
         PrepareActivateWrongPool => ActivateWrongPool,
