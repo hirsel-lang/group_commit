@@ -16,22 +16,16 @@ fn law_loss_after_commit_recovers_only_on_committed_generation() -> Result[(), (
 
     let mut coord = result.unwrap(coordinator.new(b"grp-loss-a", 2, 1, v1_digest, bounds))
     let mut o0 = support.new_owner(
-        0,
-        1,
+        result.unwrap(coordinator.take_member_slot(mut coord, 0)),
         take v1_a,
         v1_digest,
         support.initial_state(10),
-        bounds,
-        coordinator.reader(coord),
     )
     let mut o1 = support.new_owner(
-        1,
-        1,
+        result.unwrap(coordinator.take_member_slot(mut coord, 1)),
         take v1_b,
         v1_digest,
         support.initial_state(20),
-        bounds,
-        coordinator.reader(coord),
     )
 
     // Full coordinated commit to generation 2.
@@ -190,31 +184,22 @@ fn law_adversarial_release_certificate_and_stay_stopped_release() -> Result[(), 
         .unwrap(coordinator.new(b"grp-cert-beta", 1, 1, v1_digest, bounds))
 
     let mut o0 = support.new_owner(
-        0,
-        1,
+        result.unwrap(coordinator.take_member_slot(mut coord, 0)),
         take v1_a,
         v1_digest,
         support.initial_state(1),
-        bounds,
-        coordinator.reader(coord),
     )
     let mut o1 = support.new_owner(
-        1,
-        1,
+        result.unwrap(coordinator.take_member_slot(mut coord, 1)),
         take v1_b,
         v1_digest,
         support.initial_state(2),
-        bounds,
-        coordinator.reader(coord),
     )
     let mut o_foreign = support.new_owner(
-        0,
-        1,
+        result.unwrap(coordinator.take_member_slot(mut coord_foreign, 0)),
         take v1_c,
         v1_digest,
         support.initial_state(3),
-        bounds,
-        coordinator.reader(coord_foreign),
     )
 
     // Foreign group commits attempt 1 and mints a genuine ReleaseCertificate for grp-cert-beta.
@@ -376,22 +361,16 @@ fn law_failed_migration_modes_abort_cleanly_and_keep_old_state() -> Result[(), (
 
     let mut coord = result.unwrap(coordinator.new(b"grp-mig-fail", 2, 1, v1_digest, bounds))
     let mut o0 = support.new_owner(
-        0,
-        1,
+        result.unwrap(coordinator.take_member_slot(mut coord, 0)),
         take v1_a,
         v1_digest,
         support.initial_state(100),
-        bounds,
-        coordinator.reader(coord),
     )
     let mut o1 = support.new_owner(
-        1,
-        1,
+        result.unwrap(coordinator.take_member_slot(mut coord, 1)),
         take v1_b,
         v1_digest,
         support.initial_state(200),
-        bounds,
-        coordinator.reader(coord),
     )
 
     // Run 4 attempts: Rejected, Faulted, TimedOut, Capacity.
@@ -531,13 +510,10 @@ fn law_prepare_validation_and_activate_refusals_leave_serving_handle_intact() ->
 
     let mut coord = result.unwrap(coordinator.new(b"grp-prep-ref", 1, 1, v1_digest, bounds))
     let mut o = support.new_owner(
-        0,
-        1,
+        result.unwrap(coordinator.take_member_slot(mut coord, 0)),
         take v1,
         v1_digest,
         support.initial_state(5),
-        bounds,
-        coordinator.reader(coord),
     )
 
     let order = result.unwrap(coordinator.begin_attempt(mut coord, v2_digest))
@@ -649,13 +625,10 @@ fn law_reversal_uses_fresh_attempt_id_and_generation() -> Result[(), ()] {
 
     let mut coord = result.unwrap(coordinator.new(b"grp-reversal", 1, 1, v1_digest, bounds))
     let mut o = support.new_owner(
-        0,
-        1,
+        result.unwrap(coordinator.take_member_slot(mut coord, 0)),
         take v1,
         v1_digest,
         support.initial_state(0),
-        bounds,
-        coordinator.reader(coord),
     )
 
     // Attempt 1: gen 1 -> gen 2.
@@ -718,22 +691,16 @@ fn law_stale_duplicate_votes_and_ambiguity_closure() -> Result[(), ()] {
     let mut coord = result.unwrap(coordinator.new(b"grp-votes", 2, 1, v1_digest, bounds))
     let gid = coordinator.group_id(coord)
     let mut o0 = support.new_owner(
-        0,
-        1,
+        result.unwrap(coordinator.take_member_slot(mut coord, 0)),
         take v1_a,
         v1_digest,
         support.initial_state(0),
-        bounds,
-        coordinator.reader(coord),
     )
     let mut o1 = support.new_owner(
-        1,
-        1,
+        result.unwrap(coordinator.take_member_slot(mut coord, 1)),
         take v1_b,
         v1_digest,
         support.initial_state(0),
-        bounds,
-        coordinator.reader(coord),
     )
 
     // Attempt 1: both owners stage; Owner 1 settles to mint a real attempt-1
@@ -775,13 +742,70 @@ fn law_stale_duplicate_votes_and_ambiguity_closure() -> Result[(), ()] {
         _ => fail("expected AllReleased(1)"),
     }
 
-    // Attempt 2 begins.
-    let ord2 = result.unwrap(coordinator.begin_attempt(mut coord, v2_digest))
-    assert(ord2.attempt == 2)
+    // Out-of-range member ID and duplicate MemberSlot requests are refused upfront.
+    match coordinator.take_member_slot(mut coord, 9) {
+        Error(UnknownMember(9)) => (),
+        _ => fail("expected UnknownMember(9)"),
+    }
+    match coordinator.take_member_slot(mut coord, 1) {
+        Error(MemberSlotAlreadyIssued(1)) => (),
+        _ => fail("expected MemberSlotAlreadyIssued(1)"),
+    }
+
+    // Wrong-digest vote test on real Owner 1 via a misrouted PrepareOrder on Attempt 2
+    // (before Attempt 3 commits).
+    let ord2_digest_check = result.unwrap(coordinator.begin_attempt(mut coord, v2_digest))
+    assert(ord2_digest_check.attempt == 2)
     result
         .unwrap(owner.stage_candidate(
         mut o0,
-        ord2,
+        ord2_digest_check,
+        support.make_v2(),
+        v2_digest,
+        support.accept_code,
+    ))
+    let misrouted_ord = types.PrepareOrder(
+        group_id: gid,
+        attempt: 2,
+        target_generation: 2,
+        target_digest: v3_digest,
+    )
+    result
+        .unwrap(owner.stage_candidate(
+        mut o1,
+        misrouted_ord,
+        support.make_v3(),
+        v3_digest,
+        support.accept_code,
+    ))
+    result.unwrap(owner.close_intake(mut o1))
+    let bad_digest_v = result.unwrap(owner.settle_and_migrate(mut o1, support.migrate_to_v3))
+    match coordinator.apply_vote(mut coord, bad_digest_v) {
+        DigestMismatch => (),
+        _ => fail("expected DigestMismatch"),
+    }
+    let _ = result.unwrap(coordinator.abort_pending(mut coord, CoordinatorCancelled))
+    let rel0_2 = match result.unwrap(owner.observe_decision(mut o0)) {
+        AppliedAbort(generation: 1, ack: a) => a,
+        _ => fail("expected AppliedAbort on o0 for attempt 2"),
+    }
+    let rel1_2 = match result.unwrap(owner.observe_decision(mut o1)) {
+        AppliedAbort(generation: 1, ack: a) => a,
+        _ => fail("expected AppliedAbort on o1 for attempt 2"),
+    }
+    let _ = coordinator.apply_release_ack(mut coord, rel0_2)
+    match coordinator.apply_release_ack(mut coord, rel1_2) {
+        AllReleased(cert: c) => assert(coordinator.cert_attempt(c) == 2),
+        _ => fail("expected AllReleased(2)"),
+    }
+
+    // Attempt 3 begins for duplicate, wrong-group, stale, ambiguity, and commit checks.
+    let ord3 = result.unwrap(coordinator.begin_attempt(mut coord, v2_digest))
+    assert(ord3.attempt == 3)
+    result
+        .unwrap(owner.stage_candidate(
+        mut o0,
+        ord3,
         support.make_v2(),
         v2_digest,
         support.accept_code,
@@ -789,7 +813,7 @@ fn law_stale_duplicate_votes_and_ambiguity_closure() -> Result[(), ()] {
     result
         .unwrap(owner.stage_candidate(
         mut o1,
-        ord2,
+        ord3,
         support.make_v2(),
         v2_digest,
         support.accept_code,
@@ -817,13 +841,10 @@ fn law_stale_duplicate_votes_and_ambiguity_closure() -> Result[(), ()] {
     let mut coord_other = result
         .unwrap(coordinator.new(b"grp-votes-other", 1, 1, v1_digest, bounds))
     let mut o_other = support.new_owner(
-        0,
-        1,
+        result.unwrap(coordinator.take_member_slot(mut coord_other, 0)),
         support.make_v1(),
         v1_digest,
         support.initial_state(0),
-        bounds,
-        coordinator.reader(coord_other),
     )
     let ord_other = result.unwrap(coordinator.begin_attempt(mut coord_other, v2_digest))
     result
@@ -845,63 +866,6 @@ fn law_stale_duplicate_votes_and_ambiguity_closure() -> Result[(), ()] {
     match coordinator.apply_vote(mut coord, stale_v1) {
         StaleAttempt => (),
         _ => fail("expected StaleAttempt"),
-    }
-
-    // Real Owner-minted wrong-digest vote (from a misrouted PrepareOrder) must be rejected.
-    let mut o_bad_digest = support.new_owner(
-        1,
-        1,
-        support.make_v1(),
-        v1_digest,
-        support.initial_state(0),
-        bounds,
-        coordinator.reader(coord),
-    )
-    let misrouted_ord = types.PrepareOrder(
-        group_id: gid,
-        attempt: 2,
-        target_generation: 2,
-        target_digest: v3_digest,
-    )
-    result
-        .unwrap(owner.stage_candidate(
-        mut o_bad_digest,
-        misrouted_ord,
-        support.make_v3(),
-        v3_digest,
-        support.accept_code,
-    ))
-    result.unwrap(owner.close_intake(mut o_bad_digest))
-    let bad_digest_v = result
-        .unwrap(owner.settle_and_migrate(mut o_bad_digest, support.migrate_to_v3))
-    match coordinator.apply_vote(mut coord, bad_digest_v) {
-        DigestMismatch => (),
-        _ => fail("expected DigestMismatch"),
-    }
-
-    // Real Owner-minted out-of-range owner ID vote must be rejected.
-    let mut o_unknown = support.new_owner(
-        9,
-        1,
-        support.make_v1(),
-        v1_digest,
-        support.initial_state(0),
-        bounds,
-        coordinator.reader(coord),
-    )
-    result
-        .unwrap(owner.stage_candidate(
-        mut o_unknown,
-        ord2,
-        support.make_v2(),
-        v2_digest,
-        support.accept_code,
-    ))
-    result.unwrap(owner.close_intake(mut o_unknown))
-    let unknown_v = result.unwrap(owner.settle_and_migrate(mut o_unknown, support.migrate_to_v2))
-    match coordinator.apply_vote(mut coord, unknown_v) {
-        UnknownOwner => (),
-        _ => fail("expected UnknownOwner"),
     }
 
     // Ambiguity law: across repeated undecided polls / timeouts while Owner 1's
@@ -929,7 +893,7 @@ fn law_stale_duplicate_votes_and_ambiguity_closure() -> Result[(), ()] {
     assert(coordinator.commits_published(coord) == 1)
 
     // Real Owner-minted late refuse vote and post-commit abort_pending must be rejected.
-    let late_ref = owner.make_refuse_vote(o1, ord2, MigrationFailed)
+    let late_ref = owner.make_refuse_vote(o1, ord3, MigrationFailed)
     match coordinator.apply_vote(mut coord, late_ref) {
         AlreadyDecided => (),
         _ => fail("expected AlreadyDecided"),
@@ -939,7 +903,7 @@ fn law_stale_duplicate_votes_and_ambiguity_closure() -> Result[(), ()] {
         _ => fail("expected AlreadyCommitted"),
     }
 
-    // Stale attempt-1 release ack and duplicate attempt-2 release ack must be rejected.
+    // Stale attempt-1 release ack and duplicate attempt-3 release ack must be rejected.
     match coordinator.apply_release_ack(mut coord, rel1) {
         StaleAttempt => (),
         _ => fail("expected StaleAttempt for stale attempt-1 release ack"),
@@ -961,8 +925,8 @@ fn law_stale_duplicate_votes_and_ambiguity_closure() -> Result[(), ()] {
         _ => fail("expected DuplicateAck"),
     }
     match coordinator.apply_release_ack(mut coord, ack1) {
-        AllReleased(cert: c) => assert(coordinator.cert_attempt(c) == 2),
-        _ => fail("expected AllReleased(2)"),
+        AllReleased(cert: c) => assert(coordinator.cert_attempt(c) == 3),
+        _ => fail("expected AllReleased(3)"),
     }
     Ok(())
 }
@@ -983,22 +947,16 @@ fn law_adversarial_opaque_control_tokens_prevent_premature_commit_and_release() 
 
     let mut coord = result.unwrap(coordinator.new(b"grp-opaque-ctrl", 2, 1, v1_digest, bounds))
     let mut o0 = support.new_owner(
-        0,
-        1,
+        result.unwrap(coordinator.take_member_slot(mut coord, 0)),
         take v1_a,
         v1_digest,
         support.initial_state(0),
-        bounds,
-        coordinator.reader(coord),
     )
     let mut o1 = support.new_owner(
-        1,
-        1,
+        result.unwrap(coordinator.take_member_slot(mut coord, 1)),
         take v1_b,
         v1_digest,
         support.initial_state(0),
-        bounds,
-        coordinator.reader(coord),
     )
 
     // Owner 0 stages a dequeued unsettled effect.
@@ -1111,5 +1069,243 @@ fn law_adversarial_opaque_control_tokens_prevent_premature_commit_and_release() 
         _ => fail("expected RefusedAborted(OwnerStopped)"),
     }
     assert(coordinator.current_generation(coord) == 2)
+    Ok(())
+}
+
+// Adversarial law: per-instance unique membership and identical-label isolation.
+// - Two independent Coordinator instances constructed with identical caller
+//   labels, member counts, generations, digests, and bounds receive strictly
+//   distinct GroupIds and reject each other's PrepareOrders, ControlMessages,
+//   AdmittedWork tickets, and ReleaseCertificates in both directions.
+// - Each Coordinator issues at most one MemberSlot per owner_id across its
+//   entire lifetime (before and after commits, aborts, loss, and recovery),
+//   preserving exactly one live Owner per member slot.
+@test
+fn law_adversarial_identical_label_coordinators_and_unique_member_slots() -> Result[(), ()] {
+    let bounds = support.default_bounds()
+    let v1_probe = support.make_v1()
+    let v1_digest = code_handle.digest(v1_probe)
+    let v2_probe = support.make_v2()
+    let v2_digest = code_handle.digest(v2_probe)
+    let v3_probe = support.make_v3()
+    let v3_digest = code_handle.digest(v3_probe)
+
+    // Create two completely independent coordinators with IDENTICAL caller labels and parameters!
+    let mut coord_a = result
+        .unwrap(coordinator.new(b"shared-service-group", 2, 1, v1_digest, bounds))
+    let mut coord_b = result
+        .unwrap(coordinator.new(b"shared-service-group", 2, 1, v1_digest, bounds))
+
+    // Their label digests match, yet their per-instance GroupIds MUST differ!
+    assert(
+        types.group_label_digest(coordinator.group_id(coord_a))
+            == types.group_label_digest(coordinator.group_id(coord_b)),
+    )
+    assert(coordinator.group_id(coord_a) != coordinator.group_id(coord_b))
+
+    // Out-of-range member ID refused.
+    match coordinator.take_member_slot(mut coord_a, 2) {
+        Error(UnknownMember(2)) => (),
+        _ => fail("expected UnknownMember(2)"),
+    }
+
+    // Issue each MemberSlot once per coordinator.
+    let slot_a0 = result.unwrap(coordinator.take_member_slot(mut coord_a, 0))
+    let slot_a1 = result.unwrap(coordinator.take_member_slot(mut coord_a, 1))
+    let slot_b0 = result.unwrap(coordinator.take_member_slot(mut coord_b, 0))
+    let slot_b1 = result.unwrap(coordinator.take_member_slot(mut coord_b, 1))
+
+    // Second request for an already-issued MemberSlot MUST refuse immediately.
+    match coordinator.take_member_slot(mut coord_a, 0) {
+        Error(MemberSlotAlreadyIssued(0)) => (),
+        _ => fail("expected MemberSlotAlreadyIssued(0) on coord_a"),
+    }
+    match coordinator.take_member_slot(mut coord_b, 1) {
+        Error(MemberSlotAlreadyIssued(1)) => (),
+        _ => fail("expected MemberSlotAlreadyIssued(1) on coord_b"),
+    }
+
+    let mut oa0 = support.new_owner(
+        take slot_a0,
+        support.make_v1(),
+        v1_digest,
+        support.initial_state(0),
+    )
+    let mut oa1 = support.new_owner(
+        take slot_a1,
+        support.make_v1(),
+        v1_digest,
+        support.initial_state(0),
+    )
+    let mut ob0 = support.new_owner(
+        take slot_b0,
+        support.make_v1(),
+        v1_digest,
+        support.initial_state(0),
+    )
+    let mut ob1 = support.new_owner(
+        take slot_b1,
+        support.make_v1(),
+        v1_digest,
+        support.initial_state(0),
+    )
+
+    // Cross-twin ticket refusal (same label, same owner_id 0, same generation 1).
+    let ta0 = result.unwrap(owner.admit_work(mut oa0, false, 1))
+    let tb0 = result.unwrap(owner.admit_work(mut ob0, false, 1))
+    match owner.abort_call(mut oa0, tb0) {
+        Error(TicketWrongGroup) => (),
+        _ => fail("expected TicketWrongGroup across identical-label coordinators"),
+    }
+    match owner.abort_call(mut ob0, ta0) {
+        Error(TicketWrongGroup) => (),
+        _ => fail("expected TicketWrongGroup reverse direction"),
+    }
+    result.unwrap(owner.abort_call(mut oa0, ta0))
+    result.unwrap(owner.abort_call(mut ob0, tb0))
+
+    // Start attempt 1 on BOTH identical-label coordinators.
+    let ord_a = result.unwrap(coordinator.begin_attempt(mut coord_a, v2_digest))
+    let ord_b = result.unwrap(coordinator.begin_attempt(mut coord_b, v2_digest))
+
+    // Cross-twin PrepareOrder MUST be refused by stage_candidate.
+    match owner.stage_candidate(mut oa0, ord_b, support.make_v2(), v2_digest, support.accept_code) {
+        Error(WrongGroup) => (),
+        _ => fail("expected WrongGroup when staging twin PrepareOrder on oa0"),
+    }
+    match owner.stage_candidate(mut ob0, ord_a, support.make_v2(), v2_digest, support.accept_code) {
+        Error(WrongGroup) => (),
+        _ => fail("expected WrongGroup when staging twin PrepareOrder on ob0"),
+    }
+
+    // Complete full cutover on coord_b (minting genuine votes, acks, and ReleaseCertificate).
+    result
+        .unwrap(owner.stage_candidate(
+        mut ob0,
+        ord_b,
+        support.make_v2(),
+        v2_digest,
+        support.accept_code,
+    ))
+    result
+        .unwrap(owner.stage_candidate(
+        mut ob1,
+        ord_b,
+        support.make_v2(),
+        v2_digest,
+        support.accept_code,
+    ))
+    result.unwrap(owner.close_intake(mut ob0))
+    result.unwrap(owner.close_intake(mut ob1))
+    let vb0 = result.unwrap(owner.settle_and_migrate(mut ob0, support.migrate_to_v2))
+    let vb1 = result.unwrap(owner.settle_and_migrate(mut ob1, support.migrate_to_v2))
+
+    // Twin B's genuine Ready vote MUST be refused by Twin A even though labels match!
+    match coordinator.apply_vote(mut coord_a, vb0) {
+        WrongGroup => (),
+        _ => fail("expected WrongGroup when applying twin B vote to coord_a"),
+    }
+    let _ = coordinator.apply_vote(mut coord_b, vb0)
+    match coordinator.apply_vote(mut coord_b, vb1) {
+        QuorumCommitted(generation: 2, version: _) => (),
+        _ => fail("expected QuorumCommitted on coord_b"),
+    }
+    let ack_b0 = match result.unwrap(owner.observe_decision(mut ob0)) {
+        AppliedCommit(generation: 2, ack: a) => a,
+        _ => fail("expected commit on ob0"),
+    }
+    let ack_b1 = match result.unwrap(owner.observe_decision(mut ob1)) {
+        AppliedCommit(generation: 2, ack: a) => a,
+        _ => fail("expected commit on ob1"),
+    }
+    let _ = coordinator.apply_release_ack(mut coord_b, ack_b0)
+    let cert_b = match coordinator.apply_release_ack(mut coord_b, ack_b1) {
+        AllReleased(cert: c) => c,
+        _ => fail("expected AllReleased on coord_b"),
+    }
+
+    // Now advance coord_a to Committed, verify coord_a refuses twin B's ack & cert!
+    result
+        .unwrap(owner.stage_candidate(
+        mut oa0,
+        ord_a,
+        support.make_v2(),
+        v2_digest,
+        support.accept_code,
+    ))
+    result
+        .unwrap(owner.stage_candidate(
+        mut oa1,
+        ord_a,
+        support.make_v2(),
+        v2_digest,
+        support.accept_code,
+    ))
+    result.unwrap(owner.close_intake(mut oa0))
+    result.unwrap(owner.close_intake(mut oa1))
+    let va0 = result.unwrap(owner.settle_and_migrate(mut oa0, support.migrate_to_v2))
+    let va1 = result.unwrap(owner.settle_and_migrate(mut oa1, support.migrate_to_v2))
+    let _ = coordinator.apply_vote(mut coord_a, va0)
+    match coordinator.apply_vote(mut coord_a, va1) {
+        QuorumCommitted(generation: 2, version: _) => (),
+        _ => fail("expected QuorumCommitted on coord_a"),
+    }
+    let ack_a0 = match result.unwrap(owner.observe_decision(mut oa0)) {
+        AppliedCommit(generation: 2, ack: a) => a,
+        _ => fail("expected commit on oa0"),
+    }
+    // Twin B's release ack MUST be refused by coord_a!
+    match coordinator.apply_release_ack(mut coord_a, ack_b0) {
+        WrongGroup => (),
+        _ => fail("expected WrongGroup when applying twin B release ack to coord_a"),
+    }
+    // Twin B's genuine ReleaseCertificate MUST be refused by oa0!
+    match owner.reclaim_retired(mut oa0, cert_b) {
+        Error(ReleaseWrongGroup) => (),
+        _ => fail("expected ReleaseWrongGroup when reclaiming oa0 with twin B cert"),
+    }
+    assert(owner.has_retired(oa0))
+
+    // Owner oa1 is lost post-commit, then recovers on the SAME single Owner instance.
+    // Coordinator STILL refuses any second MemberSlot for owner 1 across loss & recovery!
+    let lost_a1 = owner.mark_lost(mut oa1)
+    match coordinator.take_member_slot(mut coord_a, 1) {
+        Error(MemberSlotAlreadyIssued(1)) => (),
+        _ => fail("expected MemberSlotAlreadyIssued(1) after mark_lost"),
+    }
+    result
+        .unwrap(owner.recover_stopped(
+        mut oa1,
+        2,
+        support.make_v2(),
+        v2_digest,
+        support.LedgerState(gen_tag: 2, total: 0, items: 0),
+        support.accept_code,
+    ))
+    match coordinator.take_member_slot(mut coord_a, 1) {
+        Error(MemberSlotAlreadyIssued(1)) => (),
+        _ => fail("expected MemberSlotAlreadyIssued(1) after recovery"),
+    }
+    let _ = coordinator.apply_release_ack(mut coord_a, ack_a0)
+    let cert_a = match coordinator.apply_release_ack(mut coord_a, lost_a1) {
+        AllReleased(cert: c) => c,
+        _ => fail("expected AllReleased on coord_a"),
+    }
+    // Reverse certificate check: twin A's cert refused on ob0; each twin's own cert succeeds.
+    match owner.reclaim_retired(mut ob0, cert_a) {
+        Error(ReleaseWrongGroup) => (),
+        _ => fail("expected ReleaseWrongGroup when reclaiming ob0 with twin A cert"),
+    }
+    assert(result.unwrap(owner.reclaim_retired(mut oa0, cert_a)))
+    assert(result.unwrap(owner.reclaim_retired(mut ob0, cert_b)))
+
+    // After full commit+release and after an aborted attempt, MemberSlot remains strictly once-issued.
+    let ord_a2 = result.unwrap(coordinator.begin_attempt(mut coord_a, v3_digest))
+    assert(ord_a2.attempt == 2)
+    let _ = result.unwrap(coordinator.abort_pending(mut coord_a, CoordinatorCancelled))
+    match coordinator.take_member_slot(mut coord_a, 0) {
+        Error(MemberSlotAlreadyIssued(0)) => (),
+        _ => fail("expected MemberSlotAlreadyIssued(0) after abort"),
+    }
     Ok(())
 }

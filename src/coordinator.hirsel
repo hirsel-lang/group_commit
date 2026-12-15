@@ -1,8 +1,14 @@
-// Single-coordinator once-publication & certificate-minting release gate over
-// `posted` and bounded `conn`.
+// Single-coordinator once-publication, one-time member slot issuance, and
+// certificate-minting release gate over `posted` and bounded `conn`.
 //
 // Enforces:
-// - Fixed membership and deterministic `group_id` frozen at creation.
+// - Per-instance unforgeable `GroupId` (`Unique` + label digest) frozen at
+//   creation: two independent coordinators with identical caller labels never
+//   share identity or accept each other's slots, votes, acks, or certificates.
+// - Fixed membership with strictly one-time `MemberSlot` issuance per
+//   `owner_id`: each `MemberSlot` is an opaque, non-copyable cross-unit
+//   resource consumed by `owner.new`, making duplicate or shadow owners for
+//   the same member slot unrepresentable.
 // - Monotonic non-reusable attempt IDs (reversals require a fresh attempt).
 // - Strict vote validation: rejects wrong group, unknown owners, stale
 //   attempts, digest mismatches, duplicate votes and post-decision votes.
@@ -11,20 +17,62 @@
 //   pre-decision refusal.
 // - Release gate: mints an opaque `ReleaseCertificate` bound to
 //   (group_id, attempt, generation, decision_digest) ONLY after all
-//   participating owners acknowledge the published decision (and rejects
-//   `KeptOld` after `Committed`).
+//   participating owners acknowledge the published decision.
+
+// Opaque, non-copyable, cross-unit membership capability issued at most once
+// per `owner_id` by `coordinator.take_member_slot` and consumed by move in
+// `owner.new`. Holds a `Reader[EpochSnapshot]` resource so it is move-only,
+// non-clonable (`MEM-17`), and cross-unit transferable (`cross`).
+pub opaque type MemberSlot: send + cross {
+    group_id: types.GroupId,
+    owner_id: u32,
+    initial_generation: u64,
+    bounds: types.ResourceBounds,
+    epoch_reader: Reader[types.EpochSnapshot]
+}
+
+pub fn slot_group_id(slot: MemberSlot) -> types.GroupId noalloc {
+    slot.group_id
+}
+
+pub fn slot_owner_id(slot: MemberSlot) -> u32 noalloc {
+    slot.owner_id
+}
+
+pub fn slot_initial_generation(slot: MemberSlot) -> u64 noalloc {
+    slot.initial_generation
+}
+
+pub fn slot_bounds(slot: MemberSlot) -> types.ResourceBounds noalloc {
+    slot.bounds
+}
+
+// Package-private destructuring invoked exclusively by `owner.new` to consume
+// the one-time MemberSlot capability.
+pkg fn unpack_member_slot(
+    take slot: MemberSlot,
+) -> (types.GroupId, u32, u64, types.ResourceBounds, Reader[types.EpochSnapshot]) noalloc {
+    let MemberSlot(
+        group_id: gid,
+        owner_id: oid,
+        initial_generation: gen,
+        bounds: b,
+        epoch_reader: rdr,
+    ) = slot
+    (gid, oid, gen, b, take rdr)
+}
 
 // Opaque cross-unit certificate minted exclusively by `Coordinator` once all
 // participating owners have acknowledged a decision. Required by
 // `owner.reclaim_retired` to reclaim retired handles and state.
 pub opaque type ReleaseCertificate: key + shareable + cross {
-    group_id: Inline[u8, 32],
+    group_id: types.GroupId,
     attempt: u64,
     generation: u64,
     decision_digest: Inline[u8, 32]
 }
 
-pub fn cert_group_id(cert: ReleaseCertificate) -> Inline[u8, 32] noalloc {
+pub fn cert_group_id(cert: ReleaseCertificate) -> types.GroupId noalloc {
     cert.group_id
 }
 
@@ -55,7 +103,7 @@ pub type ReleaseStatus: key + shareable + cross =
 type CoordPhase: key + shareable + cross = Idle | Pending | AwaitingRelease(committed: bool)
 
 pub opaque resource type Coordinator {
-    group_id: Inline[u8, 32],
+    group_id: types.GroupId,
     member_count: u32,
     bounds: types.ResourceBounds,
     generation: u64,
@@ -63,6 +111,7 @@ pub opaque resource type Coordinator {
     target_generation: u64,
     target_digest: Inline[u8, 32],
     phase: CoordPhase,
+    slot_issued: List[bool],
     votes_seen: List[bool],
     ready_count: u32,
     release_seen: List[bool],
@@ -85,7 +134,7 @@ pub fn new(
         Error(e) => return Error(InvalidConfig(e)),
         Ok(()) => (),
     }
-    let gid = types.compute_group_id(group_label, member_count, initial_generation, initial_digest)
+    let gid = types.mint_group_id(group_label, member_count, initial_generation, initial_digest)
     let init_snap = types.EpochSnapshot(
         group_id: gid,
         generation: initial_generation,
@@ -99,9 +148,11 @@ pub fn new(
     let first = shared.new(init_snap)
     let (pub_handle, rdr_handle) = posted.new(take first)
     let n: u64 = int.widen(member_count)
+    let mut slot_issued: List[bool] = list.with_capacity(n)
     let mut votes_seen: List[bool] = list.with_capacity(n)
     let mut release_seen: List[bool] = list.with_capacity(n)
     for _ in 0u64 .. n {
+        list.push(mut slot_issued, false)
         list.push(mut votes_seen, false)
         list.push(mut release_seen, false)
     }
@@ -114,6 +165,7 @@ pub fn new(
         target_generation: initial_generation,
         target_digest: initial_digest,
         phase: Idle,
+        slot_issued: take slot_issued,
         votes_seen: take votes_seen,
         ready_count: 0,
         release_seen: take release_seen,
@@ -129,11 +181,35 @@ pub fn new(
     }
 }
 
-pub fn group_id(c: Coordinator) -> Inline[u8, 32] noalloc {
+// Issue the single non-copyable `MemberSlot` capability for `owner_id`.
+// Refuses out-of-range IDs with `UnknownMember` and any duplicate request for
+// the same `owner_id` with `MemberSlotAlreadyIssued` for the coordinator's
+// entire lifetime.
+pub fn take_member_slot(mut c: Coordinator, owner_id: u32) -> Result[MemberSlot, types.CoordError] {
+    if owner_id >= c.member_count {
+        return Error(UnknownMember(owner_id))
+    }
+    let idx: u64 = int.widen(owner_id)
+    if c.slot_issued[idx] {
+        return Error(MemberSlotAlreadyIssued(owner_id))
+    }
+    let slot = MemberSlot(
+        group_id: c.group_id,
+        owner_id: owner_id,
+        initial_generation: c.generation,
+        bounds: c.bounds,
+        epoch_reader: posted.reader(c.master_reader),
+    )
+    let _ = list.set(mut c.slot_issued, idx, true)
+    Ok(take slot)
+}
+
+pub fn group_id(c: Coordinator) -> types.GroupId noalloc {
     c.group_id
 }
 
-// Clone a wait-free cross-unit Reader handle for a participating owner.
+// Clone a read-only wait-free cross-unit Reader handle for observation.
+// Cannot be used to construct an `Owner` (which requires a one-time `MemberSlot`).
 pub fn reader(c: Coordinator) -> Reader[types.EpochSnapshot] noalloc {
     posted.reader(c.master_reader)
 }

@@ -75,24 +75,12 @@ pub fn default_bounds() -> types.ResourceBounds noalloc {
 }
 
 pub fn new_owner(
-    owner_id: u32,
-    initial_generation: u64,
+    take slot: coordinator.MemberSlot,
     take initial_handle: code_handle.LocalCode[fn(LedgerState, u64) -> (LedgerState, LedgerOutput)],
     initial_digest: Inline[u8, 32],
     initial_state: LedgerState,
-    bounds: types.ResourceBounds,
-    take epoch_reader: Reader[types.EpochSnapshot],
 ) -> LedgerOwner {
-    result
-        .unwrap(owner.new(
-        owner_id,
-        initial_generation,
-        take initial_handle,
-        initial_digest,
-        initial_state,
-        bounds,
-        take epoch_reader,
-    ))
+    result.unwrap(owner.new(take slot, take initial_handle, initial_digest, initial_state))
 }
 
 pub fn accept_code(

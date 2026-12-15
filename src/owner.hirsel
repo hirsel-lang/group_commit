@@ -27,13 +27,13 @@ pub type OwnerStage: key + shareable + cross = Serving | Prepared | IntakeClosed
 // Opaque live one-use admission ticket bound to (group_id, owner_id,
 // effect_id, generation). Cannot be constructed outside `owner`.
 pub opaque type AdmittedWork: key + shareable + cross {
-    group_id: Inline[u8, 32],
+    group_id: types.GroupId,
     owner_id: u32,
     effect_id: u64,
     generation: u64
 }
 
-pub fn ticket_group_id(t: AdmittedWork) -> Inline[u8, 32] noalloc {
+pub fn ticket_group_id(t: AdmittedWork) -> types.GroupId noalloc {
     t.group_id
 }
 
@@ -55,7 +55,7 @@ type LiveTicket: key + shareable + cross {
 }
 
 pub opaque resource type Owner[H, S, O] {
-    group_id: Inline[u8, 32],
+    group_id: types.GroupId,
     owner_id: u32,
     generation: u64,
     state_version: u64,
@@ -81,23 +81,21 @@ pub opaque resource type Owner[H, S, O] {
     stopped_committed_gen: Option[u64]
 }
 
+// Construct the unique participating `Owner` for a group member by consuming
+// its one-time non-copyable `coordinator.MemberSlot` capability.
 pub fn new[H, S, O](
-    owner_id: u32,
-    initial_generation: u64,
+    take slot: coordinator.MemberSlot,
     take initial_handle: H,
     initial_digest: Inline[u8, 32],
     take initial_state: S,
-    bounds: types.ResourceBounds,
-    take epoch_reader: Reader[types.EpochSnapshot],
 ) -> Result[Owner[H, S, O], types.ConfigError] {
-    match types.validate_bounds(owner_id + 1, bounds) {
-        Error(e) => return Error(e),
-        Ok(()) => (),
-    }
-    let gid = {
-        let snap = posted.read(epoch_reader)
-        snap.value.group_id
-    }
+    let (
+        gid,
+        owner_id,
+        initial_generation,
+        bounds,
+        epoch_reader,
+    ) = coordinator.unpack_member_slot(take slot)
     let writer_reader = posted.reader(epoch_reader)
     let bound_writer: writer.FinalWriter[
         O,
@@ -140,7 +138,7 @@ pub fn new[H, S, O](
     }
 }
 
-pub fn group_id[H, S, O](o: Owner[H, S, O]) -> Inline[u8, 32] noalloc {
+pub fn group_id[H, S, O](o: Owner[H, S, O]) -> types.GroupId noalloc {
     o.group_id
 }
 

@@ -16,13 +16,10 @@ fn law_independent_replacement_coexists_with_stalled_group() -> Result[(), ()] {
     // Coordinated group of 1 owner stalled on an unsettled bound-writer effect.
     let mut coord = result.unwrap(coordinator.new(b"grp-indep", 1, 1, v1_digest, bounds))
     let mut grp = support.new_owner(
-        0,
-        1,
+        result.unwrap(coordinator.take_member_slot(mut coord, 0)),
         take v1_a,
         v1_digest,
         support.initial_state(0),
-        bounds,
-        coordinator.reader(coord),
     )
 
     let ticket = result.unwrap(owner.admit_work(mut grp, false, 1))
@@ -134,10 +131,9 @@ type GroupUnitHandles: cross {
 }
 
 type GroupUnitInit: cross {
-    owner_id: u32,
+    slot: coordinator.MemberSlot,
     stall_before_commit: bool,
     bounds: types.ResourceBounds,
-    epoch_reader: Reader[types.EpochSnapshot],
     to_coord: Client[types.ControlMessage],
     handles_out: Client[GroupUnitHandles],
     stalled_signal: Client[u64]
@@ -155,14 +151,14 @@ type GroupUnitReport: cross {
 
 fn group_owner_unit(take init: GroupUnitInit) -> GroupUnitReport waits {
     let GroupUnitInit(
-        owner_id: owner_id,
+        slot: slot,
         stall_before_commit: stall_before_commit,
         bounds: bounds,
-        epoch_reader: epoch_reader,
         to_coord: to_coord,
         handles_out: handles_out,
         stalled_signal: stalled_signal,
     ) = init
+    let owner_id = coordinator.slot_owner_id(slot)
 
     let (
         order_tx,
@@ -182,18 +178,11 @@ fn group_owner_unit(take init: GroupUnitInit) -> GroupUnitReport waits {
         GroupUnitHandles(order_tx: take order_tx, wake_tx: take wake_tx, cert_tx: take cert_tx),
     ))
 
-    // Each unit creates its own private local Code[F] handles (never sent cross-unit).
+    // Each unit creates its own private local Code[F] handles (never sent cross-unit)
+    // and consumes its unique cross-unit MemberSlot capability.
     let v1 = support.make_v1()
     let v1_digest = code_handle.digest(v1)
-    let mut o = support.new_owner(
-        owner_id,
-        1,
-        take v1,
-        v1_digest,
-        support.initial_state(0),
-        bounds,
-        take epoch_reader,
-    )
+    let mut o = support.new_owner(take slot, take v1, v1_digest, support.initial_state(0))
 
     // Admit & run one gen-1 work item.
     let t_old = result.unwrap(owner.admit_work(mut o, false, 100))
@@ -360,15 +349,16 @@ fn law_unrelated_unit_progress_during_stalled_group_cutover(tasks: Tasks) -> Res
         unrel_done_rx,
     ): (Client[u64], Inbox[u64]) = result.unwrap(conn.new(32, bytes 0))
 
+    let slot0 = result.unwrap(coordinator.take_member_slot(mut coord, 0))
+    let slot1 = result.unwrap(coordinator.take_member_slot(mut coord, 1))
     let unit0 = result
         .unwrap(task.spawn_unit(
         tasks,
         bytes 1048576,
         GroupUnitInit(
-            owner_id: 0,
+            slot: take slot0,
             stall_before_commit: true,
             bounds: bounds,
-            epoch_reader: coordinator.reader(coord),
             to_coord: conn.client(ctrl_tx),
             handles_out: take h0_tx,
             stalled_signal: conn.client(stalled_tx),
@@ -380,10 +370,9 @@ fn law_unrelated_unit_progress_during_stalled_group_cutover(tasks: Tasks) -> Res
         tasks,
         bytes 1048576,
         GroupUnitInit(
-            owner_id: 1,
+            slot: take slot1,
             stall_before_commit: false,
             bounds: bounds,
-            epoch_reader: coordinator.reader(coord),
             to_coord: conn.client(ctrl_tx),
             handles_out: take h1_tx,
             stalled_signal: take stalled_tx,

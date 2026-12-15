@@ -15,13 +15,10 @@ fn law_late_intake_retryable_refusal_after_close_and_ready() -> Result[(), ()] {
 
     let mut coord = result.unwrap(coordinator.new(b"grp-late-a", 1, 1, v1_digest, bounds))
     let mut o = support.new_owner(
-        0,
-        1,
+        result.unwrap(coordinator.take_member_slot(mut coord, 0)),
         take v1,
         v1_digest,
         support.initial_state(0),
-        bounds,
-        coordinator.reader(coord),
     )
 
     // Admit & complete one gen-1 item before close.
@@ -116,13 +113,10 @@ fn law_late_intake_bounded_wait_queue_and_post_commit_drain() -> Result[(), ()] 
 
     let mut coord = result.unwrap(coordinator.new(b"grp-late-b", 1, 1, v1_digest, bounds))
     let mut o = support.new_owner(
-        0,
-        1,
+        result.unwrap(coordinator.take_member_slot(mut coord, 0)),
         take v1,
         v1_digest,
         support.initial_state(0),
-        bounds,
-        coordinator.reader(coord),
     )
 
     let order = result.unwrap(coordinator.begin_attempt(mut coord, v2_digest))
@@ -211,13 +205,10 @@ fn law_delayed_effect_after_dequeue_blocks_settlement_until_final_commit() -> Re
 
     let mut coord = result.unwrap(coordinator.new(b"grp-delay", 1, 1, v1_digest, bounds))
     let mut o = support.new_owner(
-        0,
-        1,
+        result.unwrap(coordinator.take_member_slot(mut coord, 0)),
         take v1,
         v1_digest,
         support.initial_state(0),
-        bounds,
-        coordinator.reader(coord),
     )
 
     // Test-side history log of consumed committed outputs.
@@ -329,13 +320,10 @@ fn law_partial_output_must_complete_or_enter_recovery_before_commit() -> Result[
 
     let mut coord = result.unwrap(coordinator.new(b"grp-partial", 1, 1, v1_digest, bounds))
     let mut o = support.new_owner(
-        0,
-        1,
+        result.unwrap(coordinator.take_member_slot(mut coord, 0)),
         take v1,
         v1_digest,
         support.initial_state(0),
-        bounds,
-        coordinator.reader(coord),
     )
 
     // Admit two gen-1 calls and stage both outputs (100 bytes each).
@@ -445,34 +433,25 @@ fn law_adversarial_live_ticket_double_use_and_cross_owner_refusal() -> Result[()
 
     let mut coord_alpha = result
         .unwrap(coordinator.new(b"grp-ticket-alpha", 2, 1, v1_digest, bounds))
-    let coord_beta = result.unwrap(coordinator.new(b"grp-ticket-beta", 1, 1, v1_digest, bounds))
+    let mut coord_beta = result.unwrap(coordinator.new(b"grp-ticket-beta", 1, 1, v1_digest, bounds))
 
     let mut o0 = support.new_owner(
-        0,
-        1,
+        result.unwrap(coordinator.take_member_slot(mut coord_alpha, 0)),
         take v1_a,
         v1_digest,
         support.initial_state(0),
-        bounds,
-        coordinator.reader(coord_alpha),
     )
     let mut o1 = support.new_owner(
-        1,
-        1,
+        result.unwrap(coordinator.take_member_slot(mut coord_alpha, 1)),
         take v1_b,
         v1_digest,
         support.initial_state(0),
-        bounds,
-        coordinator.reader(coord_alpha),
     )
     let mut o_other_grp = support.new_owner(
-        0,
-        1,
+        result.unwrap(coordinator.take_member_slot(mut coord_beta, 0)),
         take v1_c,
         v1_digest,
         support.initial_state(0),
-        bounds,
-        coordinator.reader(coord_beta),
     )
 
     // Admit A and B on Owner 0, plus cross-owner ticket X on Owner 1 and
@@ -584,22 +563,16 @@ fn law_adversarial_bound_writer_prevents_substitution_and_late_staging() -> Resu
 
     let mut coord = result.unwrap(coordinator.new(b"grp-bound-w", 2, 1, v1_digest, bounds))
     let mut o0 = support.new_owner(
-        0,
-        1,
+        result.unwrap(coordinator.take_member_slot(mut coord, 0)),
         take v1_a,
         v1_digest,
         support.initial_state(0),
-        bounds,
-        coordinator.reader(coord),
     )
     let mut o1 = support.new_owner(
-        1,
-        1,
+        result.unwrap(coordinator.take_member_slot(mut coord, 1)),
         take v1_b,
         v1_digest,
         support.initial_state(0),
-        bounds,
-        coordinator.reader(coord),
     )
 
     // Owner 0 stages a delayed effect on its bound FinalWriter; Owner 1 stays idle/empty.
@@ -689,15 +662,12 @@ fn law_bounded_consumable_output_cycles_above_capacity_and_backpressure() -> Res
     )
     let v1 = support.make_v1()
     let v1_digest = code_handle.digest(v1)
-    let coord = result.unwrap(coordinator.new(b"grp-bounded", 1, 1, v1_digest, tight))
+    let mut coord = result.unwrap(coordinator.new(b"grp-bounded", 1, 1, v1_digest, tight))
     let mut o = support.new_owner(
-        0,
-        1,
+        result.unwrap(coordinator.take_member_slot(mut coord, 0)),
         take v1,
         v1_digest,
         support.initial_state(0),
-        tight,
-        coordinator.reader(coord),
     )
 
     // Phase A: Fill all 3 slots (2 committed buffered + 1 pending) -> 4th refuses

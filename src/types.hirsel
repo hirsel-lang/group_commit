@@ -1,7 +1,11 @@
-// Shared cross-unit metadata, bounds, opaque control messages, digests and
-// error types for coordinated owner-local group replacement.
+// Shared cross-unit metadata, bounds, opaque group identity, opaque control
+// messages, digests and error types for coordinated owner-local group
+// replacement.
 //
 // Invariants:
+// - GroupId carries a process-unique `Unique` instance token plus the SHA3-256
+//   label digest, so two independent Coordinator instances with identical
+//   caller-supplied labels never share identity.
 // - EpochSnapshot and ControlMessage carry identity, epoch and compatibility
 //   metadata only. Code and CodeSlot handles are send-only and never appear
 //   in any cross-unit snapshot.
@@ -54,6 +58,28 @@ pub fn validate_bounds(
     Ok(())
 }
 
+// Opaque per-instance group identity minted exclusively by `coordinator.new`.
+// Combines a process-unique `Unique` token with the SHA3-256 label digest so
+// two independent coordinators with identical labels remain strictly distinct.
+pub opaque type GroupId: key + shareable + cross {
+    instance: Unique,
+    label_digest: Inline[u8, 32]
+}
+
+pkg fn mint_group_id(
+    group_label: Bytes,
+    member_count: u32,
+    initial_generation: u64,
+    initial_digest: Inline[u8, 32],
+) -> GroupId {
+    let digest = compute_label_digest(group_label, member_count, initial_generation, initial_digest)
+    GroupId(instance: unique.new(), label_digest: digest)
+}
+
+pub fn group_label_digest(gid: GroupId) -> Inline[u8, 32] noalloc {
+    gid.label_digest
+}
+
 pub type DecisionKind: key + shareable + cross = Idle | Pending | Committed | Aborted
 
 pub type AbortReason: key + shareable + cross =
@@ -74,7 +100,7 @@ pub type ResumeOutcome: key + shareable + cross = ResumedNew | KeptOld | Stopped
 // target digest, membership count and single decision) — never any `Code` or
 // `CodeSlot` handle.
 pub type EpochSnapshot: key + shareable + cross {
-    group_id: Inline[u8, 32],
+    group_id: GroupId,
     generation: u64,
     attempt: u64,
     target_generation: u64,
@@ -86,7 +112,7 @@ pub type EpochSnapshot: key + shareable + cross {
 
 // Attempt assignment broadcast by the coordinator to participating owners.
 pub type PrepareOrder: key + shareable + cross {
-    group_id: Inline[u8, 32],
+    group_id: GroupId,
     attempt: u64,
     target_generation: u64,
     target_digest: Inline[u8, 32]
@@ -96,21 +122,21 @@ pub type ControlKind: key + shareable + cross = KindVoteReady | KindVoteRefuse |
 
 type ControlPayload: key + shareable + cross =
     ReadyPayload(
-        group_id: Inline[u8, 32],
+        group_id: GroupId,
         owner: u32,
         attempt: u64,
         target_digest: Inline[u8, 32],
         frozen_version: u64,
     )
     | RefusePayload(
-        group_id: Inline[u8, 32],
+        group_id: GroupId,
         owner: u32,
         attempt: u64,
         target_digest: Inline[u8, 32],
         reason: AbortReason,
     )
     | ReleaseAckPayload(
-        group_id: Inline[u8, 32],
+        group_id: GroupId,
         owner: u32,
         attempt: u64,
         generation: u64,
@@ -125,7 +151,7 @@ pub opaque type ControlMessage: key + shareable + cross {
 }
 
 pkg fn mint_vote_ready(
-    group_id: Inline[u8, 32],
+    group_id: GroupId,
     owner: u32,
     attempt: u64,
     target_digest: Inline[u8, 32],
@@ -143,7 +169,7 @@ pkg fn mint_vote_ready(
 }
 
 pkg fn mint_vote_refuse(
-    group_id: Inline[u8, 32],
+    group_id: GroupId,
     owner: u32,
     attempt: u64,
     target_digest: Inline[u8, 32],
@@ -161,7 +187,7 @@ pkg fn mint_vote_refuse(
 }
 
 pkg fn mint_release_ack(
-    group_id: Inline[u8, 32],
+    group_id: GroupId,
     owner: u32,
     attempt: u64,
     generation: u64,
@@ -192,7 +218,7 @@ pub fn control_kind(msg: ControlMessage) -> ControlKind noalloc {
     }
 }
 
-pub fn control_group_id(msg: ControlMessage) -> Inline[u8, 32] noalloc {
+pub fn control_group_id(msg: ControlMessage) -> GroupId noalloc {
     match msg.payload {
         ReadyPayload(group_id: g, owner: _, attempt: _, target_digest: _, frozen_version: _) => g,
         RefusePayload(group_id: g, owner: _, attempt: _, target_digest: _, reason: _) => g,
@@ -260,6 +286,8 @@ pub fn control_resume_outcome(msg: ControlMessage) -> Option[ResumeOutcome] noal
 
 pub type CoordError: key + shareable + cross =
     InvalidConfig(ConfigError)
+    | UnknownMember(u32)
+    | MemberSlotAlreadyIssued(u32)
     | AttemptAlreadyActive
     | AwaitingReleaseAcks
     | NoPendingAttempt
@@ -386,8 +414,8 @@ fn push_digest_bytes(mut buf: Bytes, d: Inline[u8, 32]) {
     }
 }
 
-// Compute a deterministic 32-byte group identifier.
-pub fn compute_group_id(
+// Compute a deterministic 32-byte label digest over group metadata.
+fn compute_label_digest(
     group_label: Bytes,
     member_count: u32,
     initial_generation: u64,
@@ -434,7 +462,7 @@ pub fn compute_target_digest(
 // Compute a deterministic 32-byte decision digest binding a release certificate
 // to an exact (group_id, attempt, generation, target_digest, decision).
 pub fn compute_decision_digest(
-    group_id: Inline[u8, 32],
+    group_id: GroupId,
     attempt: u64,
     generation: u64,
     target_digest: Inline[u8, 32],
@@ -442,7 +470,7 @@ pub fn compute_decision_digest(
 ) -> Inline[u8, 32] {
     let mut buf: Bytes = list.with_capacity(96)
     list.append(mut buf, b"decision-v1:")
-    push_digest_bytes(mut buf, group_id)
+    push_digest_bytes(mut buf, group_id.label_digest)
     list.put_word_le(mut buf, attempt)
     list.put_word_le(mut buf, generation)
     push_digest_bytes(mut buf, target_digest)
