@@ -1,0 +1,495 @@
+// Laws covering independent single-owner replacement and unrelated unit
+// progress under real multi-unit concurrency (`task.spawn_unit`, `conn`,
+// `posted`, and cross-unit `ReleaseCertificate` delivery).
+
+// Independent replacement upgrades cleanly without group barrier or
+// coordinator invocation even while a coordinated group is paused mid-cutover
+// on a stalled final writer.
+@test
+fn law_independent_replacement_coexists_with_stalled_group() -> Result[(), ()] {
+    let bounds = support.default_bounds()
+    let v1_a = support.make_v1()
+    let v1_digest = code_handle.digest(v1_a)
+    let v2_a = support.make_v2()
+    let v2_digest = code_handle.digest(v2_a)
+
+    // Coordinated group of 1 owner stalled on an unsettled bound-writer effect.
+    let mut coord = result.unwrap(coordinator.new(b"grp-indep", 1, 1, v1_digest, bounds))
+    let mut grp = support.new_owner(
+        0,
+        1,
+        take v1_a,
+        v1_digest,
+        support.initial_state(0),
+        bounds,
+        coordinator.reader(coord),
+    )
+
+    let ticket = result.unwrap(owner.admit_work(mut grp, false, 1))
+    let (
+        ns,
+        out,
+    ) = result
+        .unwrap(code_handle.run_local_step(
+        grp,
+        3u64,
+        bounds.step_byte_limit,
+        bounds.step_step_limit,
+    ))
+    result.unwrap(owner.finish_call_and_stage_output(mut grp, ticket, ns, out, 64))
+    result.unwrap(owner.writer_mark_dequeued(mut grp, owner.ticket_effect_id(ticket)))
+
+    let order = result.unwrap(coordinator.begin_attempt(mut coord, v2_digest))
+    result.unwrap(owner.stage_candidate(mut grp, order, take v2_a, v2_digest, support.accept_code))
+    result.unwrap(owner.close_intake(mut grp))
+    match owner.settle_and_migrate(mut grp, support.migrate_to_v2) {
+        Error(EffectsUnsettled(1)) => (),
+        _ => fail("expected EffectsUnsettled(1)"),
+    }
+    let coord_attempts_before = coordinator.current_attempt(coord)
+    let coord_commits_before = coordinator.commits_published(coord)
+    let coord_aborts_before = coordinator.aborts_published(coord)
+
+    // Independent owner upgrades v1 -> v2 -> v3 with zero coordination and zero pause.
+    let mut indep = code_handle.new_independent(
+        support.make_v1(),
+        support.initial_state(0),
+        bounds.step_byte_limit,
+        bounds.step_step_limit,
+    )
+    let r1 = result.unwrap(code_handle.independent_step(mut indep, 5u64))
+    assert(r1.gen_tag == 1 && r1.value == 15)
+
+    let g2 = result
+        .unwrap(code_handle.independent_replace(
+        mut indep,
+        support.make_v2(),
+        support.accept_code,
+        support.migrate_to_v2,
+    ))
+    assert(g2 == 2)
+    let r2 = result.unwrap(code_handle.independent_step(mut indep, 5u64))
+    assert(r2.gen_tag == 2 && r2.value == 500)
+
+    // Failed independent replacement leaves v2 intact.
+    match code_handle.independent_replace(
+        mut indep,
+        support.make_v3(),
+        support.accept_code,
+        support.migrate_reject,
+    ) {
+        Error(Rejected(_)) => (),
+        _ => fail("expected Rejected on failed independent replacement"),
+    }
+    assert(code_handle.independent_generation(indep) == 2)
+
+    let g3 = result
+        .unwrap(code_handle.independent_replace(
+        mut indep,
+        support.make_v3(),
+        support.accept_code,
+        support.migrate_to_v3,
+    ))
+    assert(g3 == 3)
+    let r3 = result.unwrap(code_handle.independent_step(mut indep, 5u64))
+    assert(r3.gen_tag == 3 && r3.value == 1005)
+    assert(code_handle.independent_steps_served(indep) == 3)
+
+    // Coordinator was never touched by independent replacements.
+    assert(
+        coordinator.current_attempt(coord) == coord_attempts_before
+            && coordinator.commits_published(coord) == coord_commits_before
+            && coordinator.aborts_published(coord) == coord_aborts_before,
+    )
+    match owner.stage(grp) {
+        IntakeClosed => (),
+        _ => fail("expected grp still IntakeClosed"),
+    }
+    assert(coordinator.current_generation(coord) == 1)
+
+    // Release stalled writer and finish coordinated cutover cleanly.
+    result.unwrap(owner.writer_commit_local(mut grp, owner.ticket_effect_id(ticket)))
+    let vote = result.unwrap(owner.settle_and_migrate(mut grp, support.migrate_to_v2))
+    let _ = coordinator.apply_vote(mut coord, vote)
+    match result.unwrap(owner.observe_decision(mut grp)) {
+        AppliedCommit(generation: 2, ack: ack) => {
+            let cert = match coordinator.apply_release_ack(mut coord, ack) {
+                AllReleased(cert: c) => c,
+                _ => fail("expected AllReleased"),
+            }
+            assert(result.unwrap(owner.reclaim_retired(mut grp, cert)))
+        },
+        _ => fail("expected commit"),
+    }
+    assert(owner.writer_no_old_commit_after_publish(grp))
+    Ok(())
+}
+
+// Cross-unit handshake types for multi-unit concurrency law.
+// `Inbox` is send-only (stays in its creating Unit); `Client` is cross.
+type GroupUnitHandles: cross {
+    order_tx: Client[types.PrepareOrder],
+    wake_tx: Client[u64],
+    cert_tx: Client[coordinator.ReleaseCertificate]
+}
+
+type GroupUnitInit: cross {
+    owner_id: u32,
+    stall_before_commit: bool,
+    bounds: types.ResourceBounds,
+    epoch_reader: Reader[types.EpochSnapshot],
+    to_coord: Client[types.ControlMessage],
+    handles_out: Client[GroupUnitHandles],
+    stalled_signal: Client[u64]
+}
+
+type GroupUnitReport: cross {
+    owner_id: u32,
+    final_generation: u64,
+    old_committed: u64,
+    new_committed: u64,
+    late_refused: u64,
+    reclaimed_retired: bool,
+    no_old_after_publish: bool
+}
+
+fn group_owner_unit(take init: GroupUnitInit) -> GroupUnitReport waits {
+    let GroupUnitInit(
+        owner_id: owner_id,
+        stall_before_commit: stall_before_commit,
+        bounds: bounds,
+        epoch_reader: epoch_reader,
+        to_coord: to_coord,
+        handles_out: handles_out,
+        stalled_signal: stalled_signal,
+    ) = init
+
+    let (
+        order_tx,
+        order_in,
+    ): (Client[types.PrepareOrder], Inbox[types.PrepareOrder]) = result.unwrap(conn.new(2, bytes 0))
+    let (wake_tx, wake_in): (Client[u64], Inbox[u64]) = result.unwrap(conn.new(4, bytes 0))
+    let (
+        cert_tx,
+        cert_in,
+    ): (
+        Client[coordinator.ReleaseCertificate],
+        Inbox[coordinator.ReleaseCertificate],
+    ) = result.unwrap(conn.new(2, bytes 0))
+    result
+        .unwrap(conn.send(
+        handles_out,
+        GroupUnitHandles(order_tx: take order_tx, wake_tx: take wake_tx, cert_tx: take cert_tx),
+    ))
+
+    // Each unit creates its own private local Code[F] handles (never sent cross-unit).
+    let v1 = support.make_v1()
+    let v1_digest = code_handle.digest(v1)
+    let mut o = support.new_owner(
+        owner_id,
+        1,
+        take v1,
+        v1_digest,
+        support.initial_state(0),
+        bounds,
+        take epoch_reader,
+    )
+
+    // Admit & run one gen-1 work item.
+    let t_old = result.unwrap(owner.admit_work(mut o, false, 100))
+    let (
+        ns_old,
+        out_old,
+    ) = result
+        .unwrap(code_handle.run_local_step(o, 8u64, bounds.step_byte_limit, bounds.step_step_limit))
+    result.unwrap(owner.finish_call_and_stage_output(mut o, t_old, ns_old, out_old, 64))
+    result.unwrap(owner.writer_mark_dequeued(mut o, owner.ticket_effect_id(t_old)))
+
+    // Wait for PrepareOrder from coordinator.
+    let order = result.unwrap(conn.receive(order_in))
+    let v2 = support.make_v2()
+    let v2_digest = code_handle.digest(v2)
+    result.unwrap(owner.stage_candidate(mut o, order, take v2, v2_digest, support.accept_code))
+    result.unwrap(owner.close_intake(mut o))
+
+    // Late intake after close is refused.
+    let mut late_refused: u64 = 0
+    match owner.admit_work(mut o, false, 999) {
+        Error(IntakeClosedRetryable) => {
+            late_refused += 1
+        },
+        _ => (),
+    }
+
+    if stall_before_commit {
+        match owner.settle_and_migrate(mut o, support.migrate_to_v2) {
+            Error(EffectsUnsettled(1)) => (),
+            _ => fail("expected EffectsUnsettled(1) while stalled"),
+        }
+        result.unwrap(conn.send(stalled_signal, 1u64))
+        let _ = result.unwrap(conn.receive(wake_in))
+    }
+
+    // Complete local commit at bound FinalWriter, then settle and migrate.
+    result.unwrap(owner.writer_commit_local(mut o, owner.ticket_effect_id(t_old)))
+    let vote = result.unwrap(owner.settle_and_migrate(mut o, support.migrate_to_v2))
+    result.unwrap(conn.send(to_coord, vote))
+
+    // Wait for coordinator to publish Committed (via `posted` reader + wake).
+    let mut ack_msg: Option[types.ControlMessage] = None
+    loop {
+        match result.unwrap(owner.observe_decision(mut o)) {
+            StillUndecided => {
+                let _ = result.unwrap(conn.receive(wake_in))
+            },
+            AppliedCommit(generation: 2, ack: ack) => {
+                ack_msg = Some(ack)
+                break
+            },
+            _ => fail("unexpected decision observation"),
+        }
+    }
+
+    // Execute post-commit gen-2 work item using prepared local v2 handle.
+    let t_new = result.unwrap(owner.admit_work(mut o, false, 200))
+    assert(owner.ticket_generation(t_new) == 2)
+    let (
+        ns_new,
+        out_new,
+    ) = result
+        .unwrap(code_handle.run_local_step(o, 7u64, bounds.step_byte_limit, bounds.step_step_limit))
+    assert(out_new.gen_tag == 2 && out_new.value == 700)
+    result.unwrap(owner.finish_call_and_stage_output(mut o, t_new, ns_new, out_new, 64))
+    result.unwrap(owner.writer_commit_local(mut o, owner.ticket_effect_id(t_new)))
+
+    result.unwrap(conn.send(to_coord, option.unwrap(ack_msg)))
+
+    // Receive minted cross-unit ReleaseCertificate and reclaim retired state.
+    let cert = result.unwrap(conn.receive(cert_in))
+    let reclaimed = result.unwrap(owner.reclaim_retired(mut o, cert))
+
+    let mut old_c: u64 = 0
+    let mut new_c: u64 = 0
+    loop {
+        match owner.writer_take_committed(mut o) {
+            Some(rec) => {
+                if rec.generation == 1 {
+                    old_c += 1
+                } else if rec.generation == 2 {
+                    new_c += 1
+                }
+            },
+            None => break,
+        }
+    }
+    GroupUnitReport(
+        owner_id: owner_id,
+        final_generation: owner.generation(o),
+        old_committed: old_c,
+        new_committed: new_c,
+        late_refused: late_refused,
+        reclaimed_retired: reclaimed && !owner.has_retired(o),
+        no_old_after_publish: owner.writer_no_old_commit_after_publish(o),
+    )
+}
+
+type UnrelatedInit: cross {
+    work_client_out: Client[Client[u64]],
+    done_out: Client[u64],
+    byte_limit: u64,
+    step_limit: u64
+}
+
+fn unrelated_worker_unit(take init: UnrelatedInit) -> u64 waits {
+    let UnrelatedInit(
+        work_client_out: work_client_out,
+        done_out: done_out,
+        byte_limit: byte_limit,
+        step_limit: step_limit,
+    ) = init
+    let (work_tx, work_in): (Client[u64], Inbox[u64]) = result.unwrap(conn.new(32, bytes 0))
+    result.unwrap(conn.send(work_client_out, take work_tx))
+    let mut worker = code_handle.new_independent(
+        support.make_v1(),
+        support.initial_state(0),
+        byte_limit,
+        step_limit,
+    )
+    loop {
+        match conn.receive(work_in) {
+            Ok(x) => {
+                if x == 0 {
+                    return code_handle.independent_steps_served(worker)
+                }
+                let out = result.unwrap(code_handle.independent_step(mut worker, x))
+                result.unwrap(conn.send(done_out, out.value))
+            },
+            Error(_) => return code_handle.independent_steps_served(worker),
+        }
+    }
+}
+
+// Real multi-unit concurrent execution (`task.spawn_unit` + `conn` + `posted`)
+// proving an unrelated unit makes uninterrupted progress while a coordinated
+// 2-owner group is stalled mid-cutover on Owner 0's bound FinalWriter.
+@test
+fn law_unrelated_unit_progress_during_stalled_group_cutover(tasks: Tasks) -> Result[(), ()] waits {
+    let bounds = support.default_bounds()
+    let v1_probe = support.make_v1()
+    let v1_digest = code_handle.digest(v1_probe)
+    let v2_probe = support.make_v2()
+    let v2_digest = code_handle.digest(v2_probe)
+
+    let mut coord = result.unwrap(coordinator.new(b"grp-multi-unit", 2, 1, v1_digest, bounds))
+    let (ctrl_tx, ctrl_rx) = result.unwrap(coordinator.open_control_channel(bounds))
+    let (
+        h0_tx,
+        h0_rx,
+    ): (Client[GroupUnitHandles], Inbox[GroupUnitHandles]) = result.unwrap(conn.new(1, bytes 0))
+    let (
+        h1_tx,
+        h1_rx,
+    ): (Client[GroupUnitHandles], Inbox[GroupUnitHandles]) = result.unwrap(conn.new(1, bytes 0))
+    let (stalled_tx, stalled_rx): (Client[u64], Inbox[u64]) = result.unwrap(conn.new(2, bytes 0))
+    let (
+        uw_tx,
+        uw_rx,
+    ): (Client[Client[u64]], Inbox[Client[u64]]) = result.unwrap(conn.new(1, bytes 0))
+    let (
+        unrel_done_tx,
+        unrel_done_rx,
+    ): (Client[u64], Inbox[u64]) = result.unwrap(conn.new(32, bytes 0))
+
+    let unit0 = result
+        .unwrap(task.spawn_unit(
+        tasks,
+        bytes 1048576,
+        GroupUnitInit(
+            owner_id: 0,
+            stall_before_commit: true,
+            bounds: bounds,
+            epoch_reader: coordinator.reader(coord),
+            to_coord: conn.client(ctrl_tx),
+            handles_out: take h0_tx,
+            stalled_signal: conn.client(stalled_tx),
+        ),
+        group_owner_unit,
+    ))
+    let unit1 = result
+        .unwrap(task.spawn_unit(
+        tasks,
+        bytes 1048576,
+        GroupUnitInit(
+            owner_id: 1,
+            stall_before_commit: false,
+            bounds: bounds,
+            epoch_reader: coordinator.reader(coord),
+            to_coord: conn.client(ctrl_tx),
+            handles_out: take h1_tx,
+            stalled_signal: take stalled_tx,
+        ),
+        group_owner_unit,
+    ))
+    let unrelated = result
+        .unwrap(task.spawn_unit(
+        tasks,
+        bytes 1048576,
+        UnrelatedInit(
+            work_client_out: take uw_tx,
+            done_out: take unrel_done_tx,
+            byte_limit: bounds.step_byte_limit,
+            step_limit: bounds.step_step_limit,
+        ),
+        unrelated_worker_unit,
+    ))
+
+    let GroupUnitHandles(
+        order_tx: ord0_tx,
+        wake_tx: wake0_tx,
+        cert_tx: cert0_tx,
+    ) = result.unwrap(conn.receive(h0_rx))
+    let GroupUnitHandles(
+        order_tx: ord1_tx,
+        wake_tx: wake1_tx,
+        cert_tx: cert1_tx,
+    ) = result.unwrap(conn.receive(h1_rx))
+    let unrel_tx = result.unwrap(conn.receive(uw_rx))
+
+    let order = result.unwrap(coordinator.begin_attempt(mut coord, v2_digest))
+    result.unwrap(conn.send(ord0_tx, order))
+    result.unwrap(conn.send(ord1_tx, order))
+
+    // Wait until Owner 0 confirms it is stalled AND Owner 1 has voted Ready.
+    let sig = result.unwrap(conn.receive(stalled_rx))
+    assert(sig == 1)
+    let first_vote = result.unwrap(conn.receive(ctrl_rx))
+    match coordinator.apply_vote(mut coord, first_vote) {
+        Recorded(ready_count: 1, required: 2) => (),
+        _ => fail("expected Recorded(1, 2)"),
+    }
+    assert(coordinator.is_pending(coord))
+
+    // While the coordinated group is stalled mid-cutover, unrelated worker
+    // processes 25 continuous items with zero blocking.
+    let mut unrelated_sum: u64 = 0
+    for i in 1u64 .. 26 {
+        result.unwrap(conn.send(unrel_tx, i))
+        let out_val = result.unwrap(conn.receive(unrel_done_rx))
+        assert(out_val == i + 10)
+        unrelated_sum += out_val
+    }
+    assert(unrelated_sum == 575)
+    assert(coordinator.is_pending(coord) && coordinator.current_generation(coord) == 1)
+
+    // Unblock Owner 0 -> receives 2nd Ready vote -> commits ONCE.
+    result.unwrap(conn.send(wake0_tx, 1u64))
+    let second_vote = result.unwrap(conn.receive(ctrl_rx))
+    match coordinator.apply_vote(mut coord, second_vote) {
+        QuorumCommitted(generation: 2, version: _) => (),
+        _ => fail("expected QuorumCommitted(2)"),
+    }
+    assert(coordinator.commits_published(coord) == 1)
+
+    // Wake both owners so parked readers re-check `posted` and apply Committed.
+    result.unwrap(conn.send(wake0_tx, 2u64))
+    result.unwrap(conn.send(wake1_tx, 2u64))
+
+    let ack_a = result.unwrap(conn.receive(ctrl_rx))
+    match coordinator.apply_release_ack(mut coord, ack_a) {
+        AckRecorded(ack_count: 1, required: 2) => (),
+        _ => fail("expected AckRecorded(1, 2)"),
+    }
+    let ack_b = result.unwrap(conn.receive(ctrl_rx))
+    let cert = match coordinator.apply_release_ack(mut coord, ack_b) {
+        AllReleased(cert: c) => c,
+        _ => fail("expected AllReleased"),
+    }
+
+    // Deliver minted ReleaseCertificate cross-unit to both owners.
+    result.unwrap(conn.send(cert0_tx, cert))
+    result.unwrap(conn.send(cert1_tx, cert))
+
+    result.unwrap(conn.send(unrel_tx, 0u64))
+    let unrel_count = result.unwrap(task.join(take unrelated))
+    let rep0 = result.unwrap(task.join(take unit0))
+    let rep1 = result.unwrap(task.join(take unit1))
+
+    assert(unrel_count == 25)
+    assert(
+        rep0.final_generation == 2
+            && rep0.old_committed == 1
+            && rep0.new_committed == 1
+            && rep0.late_refused == 1
+            && rep0.reclaimed_retired
+            && rep0.no_old_after_publish,
+    )
+    assert(
+        rep1.final_generation == 2
+            && rep1.old_committed == 1
+            && rep1.new_committed == 1
+            && rep1.late_refused == 1
+            && rep1.reclaimed_retired
+            && rep1.no_old_after_publish,
+    )
+    Ok(())
+}

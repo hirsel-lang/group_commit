@@ -1,0 +1,923 @@
+// Laws covering post-commit owner loss & recovery, certificate-gated
+// retirement reclamation, failed migrations, pre-decision activation refusals,
+// reversals via fresh attempts, stale/duplicate votes, and ambiguity closure.
+
+// Owner lost after commit must recover only on the committed generation with
+// matching digest — never on an older or mismatched generation.
+@test
+fn law_loss_after_commit_recovers_only_on_committed_generation() -> Result[(), ()] {
+    let bounds = support.default_bounds()
+    let v1_a = support.make_v1()
+    let v1_b = support.make_v1()
+    let v1_digest = code_handle.digest(v1_a)
+    let v2_a = support.make_v2()
+    let v2_b = support.make_v2()
+    let v2_digest = code_handle.digest(v2_a)
+
+    let mut coord = result.unwrap(coordinator.new(b"grp-loss-a", 2, 1, v1_digest, bounds))
+    let mut o0 = support.new_owner(
+        0,
+        1,
+        take v1_a,
+        v1_digest,
+        support.initial_state(10),
+        bounds,
+        coordinator.reader(coord),
+    )
+    let mut o1 = support.new_owner(
+        1,
+        1,
+        take v1_b,
+        v1_digest,
+        support.initial_state(20),
+        bounds,
+        coordinator.reader(coord),
+    )
+
+    // Full coordinated commit to generation 2.
+    let order = result.unwrap(coordinator.begin_attempt(mut coord, v2_digest))
+    result.unwrap(owner.stage_candidate(mut o0, order, take v2_a, v2_digest, support.accept_code))
+    result.unwrap(owner.stage_candidate(mut o1, order, take v2_b, v2_digest, support.accept_code))
+    result.unwrap(owner.close_intake(mut o0))
+    result.unwrap(owner.close_intake(mut o1))
+    let vote0 = result.unwrap(owner.settle_and_migrate(mut o0, support.migrate_to_v2))
+    let vote1 = result.unwrap(owner.settle_and_migrate(mut o1, support.migrate_to_v2))
+    match coordinator.apply_vote(mut coord, vote0) {
+        Recorded(ready_count: 1, required: 2) => (),
+        _ => fail("expected Recorded(1, 2)"),
+    }
+    match coordinator.apply_vote(mut coord, vote1) {
+        QuorumCommitted(generation: 2, version: _) => (),
+        _ => fail("expected QuorumCommitted(2)"),
+    }
+
+    // Owner 0 resumes cleanly on gen 2.
+    let ack0 = match result.unwrap(owner.observe_decision(mut o0)) {
+        AppliedCommit(generation: 2, ack: a) => a,
+        _ => fail("expected AppliedCommit on o0"),
+    }
+
+    // Owner 1 is lost right after commit publication.
+    let lost_ack1 = owner.mark_lost(mut o1)
+    match owner.stage(o1) {
+        Stopped => (),
+        _ => fail("expected Stopped"),
+    }
+    match owner.admit_work(mut o1, false, 1) {
+        Error(OwnerIsStopped) => (),
+        _ => fail("expected OwnerIsStopped"),
+    }
+
+    // Attempt 1: Recover on OLD generation 1 -> must refuse and stay Stopped.
+    let old_cand = support.make_v1()
+    let old_dig = code_handle.digest(old_cand)
+    match owner.recover_stopped(
+        mut o1,
+        1,
+        take old_cand,
+        old_dig,
+        support.initial_state(20),
+        support.accept_code,
+    ) {
+        Error(OldGenerationForbidden(requested: 1, required: 2)) => (),
+        _ => fail("expected OldGenerationForbidden"),
+    }
+    match owner.stage(o1) {
+        Stopped => (),
+        _ => fail("expected still Stopped"),
+    }
+
+    // Attempt 2: Recover on gen 2 with WRONG digest -> must refuse and stay Stopped.
+    let wrong_cand = support.make_v3()
+    let wrong_dig = code_handle.digest(wrong_cand)
+    match owner.recover_stopped(
+        mut o1,
+        2,
+        take wrong_cand,
+        wrong_dig,
+        support.LedgerState(gen_tag: 2, total: 20, items: 0),
+        support.accept_code,
+    ) {
+        Error(RecoveryDigestMismatch) => (),
+        _ => fail("expected RecoveryDigestMismatch"),
+    }
+    match owner.stage(o1) {
+        Stopped => (),
+        _ => fail("expected still Stopped"),
+    }
+
+    // Attempt 3: Recover on future generation 3 -> must refuse and stay Stopped.
+    let fut_cand = support.make_v2()
+    match owner.recover_stopped(
+        mut o1,
+        3,
+        take fut_cand,
+        v2_digest,
+        support.LedgerState(gen_tag: 2, total: 20, items: 0),
+        support.accept_code,
+    ) {
+        Error(FutureGenerationForbidden(requested: 3, committed: 2)) => (),
+        _ => fail("expected FutureGenerationForbidden"),
+    }
+    match owner.stage(o1) {
+        Stopped => (),
+        _ => fail("expected still Stopped"),
+    }
+
+    // Attempt 4: Recover on COMMITTED generation 2 with matching digest -> succeeds.
+    let good_cand = support.make_v2()
+    result
+        .unwrap(owner.recover_stopped(
+        mut o1,
+        2,
+        take good_cand,
+        v2_digest,
+        support.LedgerState(gen_tag: 2, total: 20, items: 0),
+        support.accept_code,
+    ))
+    match owner.stage(o1) {
+        Serving => (),
+        _ => fail("expected Serving after committed-gen recovery"),
+    }
+    assert(owner.generation(o1) == 2)
+
+    // Owner 1 executes gen-2 code (* 100), never gen-1 code.
+    let (
+        _ns,
+        out,
+    ) = result
+        .unwrap(code_handle.run_local_step(
+        o1,
+        6u64,
+        bounds.step_byte_limit,
+        bounds.step_step_limit,
+    ))
+    assert(out.gen_tag == 2 && out.value == 600)
+
+    match coordinator.apply_release_ack(mut coord, ack0) {
+        AckRecorded(ack_count: 1, required: 2) => (),
+        _ => fail("expected AckRecorded(1, 2)"),
+    }
+    match coordinator.apply_release_ack(mut coord, lost_ack1) {
+        AllReleased(cert: cert) => {
+            assert(result.unwrap(owner.reclaim_retired(mut o0, cert)))
+        },
+        _ => fail("expected AllReleased"),
+    }
+    Ok(())
+}
+
+// Adversarial law: ReleaseCertificate minting and verification.
+// Rejects pre-ack release, wrong-group certificates, wrong-attempt
+// certificates, and bogus post-commit KeptOld acks; staying Stopped allows
+// release completion so healthy peer reclaims retired state with minted cert.
+@test
+fn law_adversarial_release_certificate_and_stay_stopped_release() -> Result[(), ()] {
+    let bounds = support.default_bounds()
+    let v1_a = support.make_v1()
+    let v1_b = support.make_v1()
+    let v1_c = support.make_v1()
+    let v1_digest = code_handle.digest(v1_a)
+    let v2_a = support.make_v2()
+    let v2_b = support.make_v2()
+    let v2_c = support.make_v2()
+    let v2_digest = code_handle.digest(v2_a)
+    let v3_probe = support.make_v3()
+    let v3_digest = code_handle.digest(v3_probe)
+
+    let mut coord = result.unwrap(coordinator.new(b"grp-cert-alpha", 2, 1, v1_digest, bounds))
+    let mut coord_foreign = result
+        .unwrap(coordinator.new(b"grp-cert-beta", 1, 1, v1_digest, bounds))
+
+    let mut o0 = support.new_owner(
+        0,
+        1,
+        take v1_a,
+        v1_digest,
+        support.initial_state(1),
+        bounds,
+        coordinator.reader(coord),
+    )
+    let mut o1 = support.new_owner(
+        1,
+        1,
+        take v1_b,
+        v1_digest,
+        support.initial_state(2),
+        bounds,
+        coordinator.reader(coord),
+    )
+    let mut o_foreign = support.new_owner(
+        0,
+        1,
+        take v1_c,
+        v1_digest,
+        support.initial_state(3),
+        bounds,
+        coordinator.reader(coord_foreign),
+    )
+
+    // Foreign group commits attempt 1 and mints a genuine ReleaseCertificate for grp-cert-beta.
+    let f_ord = result.unwrap(coordinator.begin_attempt(mut coord_foreign, v2_digest))
+    result
+        .unwrap(owner.stage_candidate(
+        mut o_foreign,
+        f_ord,
+        take v2_c,
+        v2_digest,
+        support.accept_code,
+    ))
+    result.unwrap(owner.close_intake(mut o_foreign))
+    let f_vote = result.unwrap(owner.settle_and_migrate(mut o_foreign, support.migrate_to_v2))
+    let _ = coordinator.apply_vote(mut coord_foreign, f_vote)
+    let f_ack = match result.unwrap(owner.observe_decision(mut o_foreign)) {
+        AppliedCommit(generation: 2, ack: a) => a,
+        _ => fail("expected foreign commit"),
+    }
+    let foreign_cert = match coordinator.apply_release_ack(mut coord_foreign, f_ack) {
+        AllReleased(cert: c) => c,
+        _ => fail("expected foreign AllReleased"),
+    }
+
+    // Alpha group commits attempt 1.
+    let order = result.unwrap(coordinator.begin_attempt(mut coord, v2_digest))
+    result.unwrap(owner.stage_candidate(mut o0, order, take v2_a, v2_digest, support.accept_code))
+    result.unwrap(owner.stage_candidate(mut o1, order, take v2_b, v2_digest, support.accept_code))
+    result.unwrap(owner.close_intake(mut o0))
+    result.unwrap(owner.close_intake(mut o1))
+    let vote0 = result.unwrap(owner.settle_and_migrate(mut o0, support.migrate_to_v2))
+    let vote1 = result.unwrap(owner.settle_and_migrate(mut o1, support.migrate_to_v2))
+    let _ = coordinator.apply_vote(mut coord, vote0)
+    let _ = coordinator.apply_vote(mut coord, vote1)
+
+    let ack0 = match result.unwrap(owner.observe_decision(mut o0)) {
+        AppliedCommit(generation: _, ack: a) => a,
+        _ => fail("expected commit"),
+    }
+    let stopped_ack1 = owner.mark_lost(mut o1)
+
+    // Pre-ack: coordinator has NOT minted any ReleaseCertificate yet, and attempt slot is locked!
+    assert(coordinator.release_certificate(coord, 1) == None)
+    match coordinator.begin_attempt(mut coord, v3_digest) {
+        Error(AwaitingReleaseAcks) => (),
+        _ => fail("expected AwaitingReleaseAcks"),
+    }
+
+    // Wrong-group certificate from coord_foreign MUST be rejected!
+    match owner.reclaim_retired(mut o0, foreign_cert) {
+        Error(ReleaseWrongGroup) => (),
+        _ => fail("expected ReleaseWrongGroup for foreign certificate"),
+    }
+    assert(owner.has_retired(o0))
+
+    // Coordinator must reject bogus KeptOld release ack after Committed!
+    let bogus: types.ControlMessage = ReleaseAck(
+        group_id: coordinator.group_id(coord),
+        owner: 1,
+        attempt: 1,
+        generation: 1,
+        outcome: KeptOld,
+    )
+    match coordinator.apply_release_ack(mut coord, bogus) {
+        InvalidPostCommitOutcome => (),
+        _ => fail("expected InvalidPostCommitOutcome"),
+    }
+
+    // Legitimate ResumedNew + StoppedPostCommit mint the alpha attempt-1 ReleaseCertificate.
+    match coordinator.apply_release_ack(mut coord, ack0) {
+        AckRecorded(ack_count: 1, required: 2) => (),
+        _ => fail("expected AckRecorded(1, 2)"),
+    }
+    assert(coordinator.release_certificate(coord, 1) == None)
+    let cert1 = match coordinator.apply_release_ack(mut coord, stopped_ack1) {
+        AllReleased(cert: c) => c,
+        _ => fail("expected AllReleased"),
+    }
+    assert(coordinator.release_certificate(coord, 1) == Some(cert1))
+    assert(result.unwrap(owner.reclaim_retired(mut o0, cert1)))
+    assert(!owner.has_retired(o0))
+    match owner.stage(o1) {
+        Stopped => (),
+        _ => fail("expected o1 to remain Stopped"),
+    }
+
+    // Recover o1 on committed gen 2 and commit attempt 2 (gen 2 -> gen 3), then
+    // verify stale attempt-1 certificate `cert1` CANNOT reclaim attempt-2 retirement!
+    result
+        .unwrap(owner.recover_stopped(
+        mut o1,
+        2,
+        support.make_v2(),
+        v2_digest,
+        support.LedgerState(gen_tag: 2, total: 2, items: 0),
+        support.accept_code,
+    ))
+    let ord2 = result.unwrap(coordinator.begin_attempt(mut coord, v3_digest))
+    result
+        .unwrap(owner.stage_candidate(
+        mut o0,
+        ord2,
+        support.make_v3(),
+        v3_digest,
+        support.accept_code,
+    ))
+    result
+        .unwrap(owner.stage_candidate(
+        mut o1,
+        ord2,
+        support.make_v3(),
+        v3_digest,
+        support.accept_code,
+    ))
+    result.unwrap(owner.close_intake(mut o0))
+    result.unwrap(owner.close_intake(mut o1))
+    let v0_2 = result.unwrap(owner.settle_and_migrate(mut o0, support.migrate_to_v3))
+    let v1_2 = result.unwrap(owner.settle_and_migrate(mut o1, support.migrate_to_v3))
+    let _ = coordinator.apply_vote(mut coord, v0_2)
+    let _ = coordinator.apply_vote(mut coord, v1_2)
+    let ack0_2 = match result.unwrap(owner.observe_decision(mut o0)) {
+        AppliedCommit(generation: 3, ack: a) => a,
+        _ => fail("expected commit attempt 2 on o0"),
+    }
+    let ack1_2 = match result.unwrap(owner.observe_decision(mut o1)) {
+        AppliedCommit(generation: 3, ack: a) => a,
+        _ => fail("expected commit attempt 2 on o1"),
+    }
+
+    // Wrong-attempt certificate `cert1` (for attempt 1) MUST be rejected for attempt 2!
+    match owner.reclaim_retired(mut o0, cert1) {
+        Error(ReleaseWrongAttempt(expected: 2, got: 1)) => (),
+        _ => fail("expected ReleaseWrongAttempt for stale attempt-1 certificate"),
+    }
+    assert(owner.has_retired(o0))
+
+    let _ = coordinator.apply_release_ack(mut coord, ack0_2)
+    let cert2 = match coordinator.apply_release_ack(mut coord, ack1_2) {
+        AllReleased(cert: c) => c,
+        _ => fail("expected AllReleased for attempt 2"),
+    }
+    assert(result.unwrap(owner.reclaim_retired(mut o0, cert2)))
+    assert(!owner.has_retired(o0))
+    Ok(())
+}
+
+// Failed migration (explicit Error, isolate Fault, OutOfTime, and byte
+// Capacity) aborts cleanly, leaves old state/handle intact, and never commits.
+@test
+fn law_failed_migration_modes_abort_cleanly_and_keep_old_state() -> Result[(), ()] {
+    let bounds = types.ResourceBounds(
+        max_intake_queue: 2,
+        max_in_flight: 2,
+        max_output_slots: 4,
+        max_control_messages: 8,
+        migration_byte_limit: 4096,
+        migration_step_limit: 2000,
+        step_byte_limit: 65536,
+        step_step_limit: 50000,
+    )
+    let v1_a = support.make_v1()
+    let v1_b = support.make_v1()
+    let v1_digest = code_handle.digest(v1_a)
+    let v2_probe = support.make_v2()
+    let v2_digest = code_handle.digest(v2_probe)
+
+    let mut coord = result.unwrap(coordinator.new(b"grp-mig-fail", 2, 1, v1_digest, bounds))
+    let mut o0 = support.new_owner(
+        0,
+        1,
+        take v1_a,
+        v1_digest,
+        support.initial_state(100),
+        bounds,
+        coordinator.reader(coord),
+    )
+    let mut o1 = support.new_owner(
+        1,
+        1,
+        take v1_b,
+        v1_digest,
+        support.initial_state(200),
+        bounds,
+        coordinator.reader(coord),
+    )
+
+    // Run 4 attempts: Rejected, Faulted, TimedOut, Capacity.
+    for mode in 0u64 .. 4 {
+        let order = result.unwrap(coordinator.begin_attempt(mut coord, v2_digest))
+        assert(order.attempt == mode + 1)
+        result
+            .unwrap(owner.stage_candidate(
+            mut o0,
+            order,
+            support.make_v2(),
+            v2_digest,
+            support.accept_code,
+        ))
+        result
+            .unwrap(owner.stage_candidate(
+            mut o1,
+            order,
+            support.make_v2(),
+            v2_digest,
+            support.accept_code,
+        ))
+        result.unwrap(owner.close_intake(mut o0))
+        result.unwrap(owner.close_intake(mut o1))
+
+        let v0 = result.unwrap(owner.settle_and_migrate(mut o0, support.migrate_to_v2))
+        match coordinator.apply_vote(mut coord, v0) {
+            Recorded(ready_count: 1, required: 2) => (),
+            _ => fail("expected Recorded(1, 2)"),
+        }
+
+        let mig_res = if mode == 0 {
+            owner.settle_and_migrate(mut o1, support.migrate_reject)
+        } else if mode == 1 {
+            owner.settle_and_migrate(mut o1, support.migrate_fault)
+        } else if mode == 2 {
+            owner.settle_and_migrate(mut o1, support.migrate_timeout)
+        } else {
+            owner.settle_and_migrate(mut o1, support.migrate_oom)
+        }
+        let refuse_msg = match mig_res {
+            Error(MigrationFailed(kind, msg)) => {
+                if mode == 0 {
+                    match kind {
+                        Rejected(_) => (),
+                        _ => fail("expected Rejected"),
+                    }
+                } else if mode == 1 {
+                    match kind {
+                        Faulted => (),
+                        _ => fail("expected Faulted"),
+                    }
+                } else if mode == 2 {
+                    match kind {
+                        TimedOut => (),
+                        _ => fail("expected TimedOut"),
+                    }
+                } else {
+                    match kind {
+                        Capacity => (),
+                        _ => fail("expected Capacity"),
+                    }
+                }
+                msg
+            },
+            _ => fail("expected MigrationFailed"),
+        }
+
+        match owner.stage(o1) {
+            IntakeClosed => (),
+            _ => fail("expected IntakeClosed pending abort"),
+        }
+        match result.unwrap(owner.observe_decision(mut o1)) {
+            StillUndecided => (),
+            _ => fail("expected StillUndecided before abort publish"),
+        }
+
+        match coordinator.apply_vote(mut coord, refuse_msg) {
+            RefusedAborted(reason: _, version: _) => (),
+            _ => fail("expected RefusedAborted"),
+        }
+        assert(coordinator.current_generation(coord) == 1)
+        assert(coordinator.commits_published(coord) == 0)
+        assert(coordinator.aborts_published(coord) == mode + 1)
+
+        let ack0 = match result.unwrap(owner.observe_decision(mut o0)) {
+            AppliedAbort(generation: 1, ack: a) => a,
+            _ => fail("expected AppliedAbort on o0"),
+        }
+        let ack1 = match result.unwrap(owner.observe_decision(mut o1)) {
+            AppliedAbort(generation: 1, ack: a) => a,
+            _ => fail("expected AppliedAbort on o1"),
+        }
+        let _ = coordinator.apply_release_ack(mut coord, ack0)
+        match coordinator.apply_release_ack(mut coord, ack1) {
+            AllReleased(cert: cert) => assert(coordinator.cert_attempt(cert) == mode + 1),
+            _ => fail("expected AllReleased"),
+        }
+
+        let s0 = option.unwrap(owner.active_state(o0))
+        let s1 = option.unwrap(owner.active_state(o1))
+        assert(s0.gen_tag == 1 && s0.total == 100 && s1.gen_tag == 1 && s1.total == 200)
+        let (
+            _ns,
+            out,
+        ) = result
+            .unwrap(code_handle.run_local_step(
+            o1,
+            5u64,
+            bounds.step_byte_limit,
+            bounds.step_step_limit,
+        ))
+        assert(out.gen_tag == 1 && out.value == 15)
+    }
+    Ok(())
+}
+
+// Precommit prepare validation refusals and all three `code.ActivateError`
+// refusals (`WrongPool`, `Stale`, `Capacity`) map cleanly to pre-decision
+// aborts and leave the serving handle completely untouched.
+@test
+fn law_prepare_validation_and_activate_refusals_leave_serving_handle_intact() -> Result[(), ()] {
+    let bounds = types.ResourceBounds(
+        max_intake_queue: 2,
+        max_in_flight: 2,
+        max_output_slots: 4,
+        max_control_messages: 8,
+        migration_byte_limit: 4096,
+        migration_step_limit: 2000,
+        step_byte_limit: 65536,
+        step_step_limit: 50000,
+    )
+    let v1 = support.make_v1()
+    let v1_digest = code_handle.digest(v1)
+    let v2_probe = support.make_v2()
+    let v2_digest = code_handle.digest(v2_probe)
+
+    let mut coord = result.unwrap(coordinator.new(b"grp-prep-ref", 1, 1, v1_digest, bounds))
+    let mut o = support.new_owner(
+        0,
+        1,
+        take v1,
+        v1_digest,
+        support.initial_state(5),
+        bounds,
+        coordinator.reader(coord),
+    )
+
+    let order = result.unwrap(coordinator.begin_attempt(mut coord, v2_digest))
+
+    let bad_v3 = support.make_v3()
+    let bad_v3_dig = code_handle.digest(bad_v3)
+    match owner.stage_candidate(mut o, order, take bad_v3, bad_v3_dig, support.accept_code) {
+        Error(CandidateDigestMismatch) => (),
+        _ => fail("expected CandidateDigestMismatch"),
+    }
+    match owner.stage_candidate(mut o, order, support.make_v2(), v2_digest, support.reject_code) {
+        Error(ValidationRejected) => (),
+        _ => fail("expected ValidationRejected"),
+    }
+    match owner.stage_candidate(mut o, order, support.make_v2(), v2_digest, support.fault_code) {
+        Error(ValidationFaulted) => (),
+        _ => fail("expected ValidationFaulted"),
+    }
+    match owner.stage_candidate(mut o, order, support.make_v2(), v2_digest, support.timeout_code) {
+        Error(ValidationTimedOut) => (),
+        _ => fail("expected ValidationTimedOut"),
+    }
+
+    // All three `code.ActivateError` refusals mapped pre-decision.
+    let act_wrong: Result[
+        code_handle.LocalCode[
+            fn(support.LedgerState, u64) -> (support.LedgerState, support.LedgerOutput),
+        ],
+        code.ActivateError,
+    ] = Error(WrongPool)
+    match owner.stage_prepared_result(
+        mut o,
+        order,
+        take act_wrong,
+        v2_digest,
+        support.accept_code,
+    ) {
+        Error(PrepareActivateWrongPool) => (),
+        _ => fail("expected PrepareActivateWrongPool"),
+    }
+    let act_stale: Result[
+        code_handle.LocalCode[
+            fn(support.LedgerState, u64) -> (support.LedgerState, support.LedgerOutput),
+        ],
+        code.ActivateError,
+    ] = Error(Stale(7))
+    match owner.stage_prepared_result(
+        mut o,
+        order,
+        take act_stale,
+        v2_digest,
+        support.accept_code,
+    ) {
+        Error(PrepareActivateStale(7)) => (),
+        _ => fail("expected PrepareActivateStale(7)"),
+    }
+    let act_cap: Result[
+        code_handle.LocalCode[
+            fn(support.LedgerState, u64) -> (support.LedgerState, support.LedgerOutput),
+        ],
+        code.ActivateError,
+    ] = Error(Capacity)
+    let cap_err = match owner.stage_prepared_result(
+        mut o,
+        order,
+        take act_cap,
+        v2_digest,
+        support.accept_code,
+    ) {
+        Error(e) => e,
+        Ok(()) => fail("expected PrepareActivateCapacity"),
+    }
+    match cap_err {
+        PrepareActivateCapacity => (),
+        _ => fail("expected PrepareActivateCapacity"),
+    }
+    match owner.stage(o) {
+        Serving => (),
+        _ => fail("expected Serving after all prepare refusals"),
+    }
+
+    let (
+        _ns,
+        out,
+    ) = result
+        .unwrap(code_handle.run_local_step(o, 7u64, bounds.step_byte_limit, bounds.step_step_limit))
+    assert(out.gen_tag == 1 && out.value == 17)
+
+    let reason = types.abort_reason_from_stage(cap_err)
+    let ref_vote = owner.make_refuse_vote(o, order, reason)
+    match coordinator.apply_vote(mut coord, ref_vote) {
+        RefusedAborted(reason: ActivateCapacity, version: _) => (),
+        _ => fail("expected RefusedAborted(ActivateCapacity)"),
+    }
+    Ok(())
+}
+
+// Reversal after commit must use a fresh monotonically increasing attempt ID
+// and a new generation (never reopen an old generation in place).
+@test
+fn law_reversal_uses_fresh_attempt_id_and_generation() -> Result[(), ()] {
+    let bounds = support.default_bounds()
+    let v1 = support.make_v1()
+    let v1_digest = code_handle.digest(v1)
+    let v2 = support.make_v2()
+    let v2_digest = code_handle.digest(v2)
+    let rev = support.make_v1_reversal()
+    let rev_digest = code_handle.digest(rev)
+
+    let mut coord = result.unwrap(coordinator.new(b"grp-reversal", 1, 1, v1_digest, bounds))
+    let mut o = support.new_owner(
+        0,
+        1,
+        take v1,
+        v1_digest,
+        support.initial_state(0),
+        bounds,
+        coordinator.reader(coord),
+    )
+
+    // Attempt 1: gen 1 -> gen 2.
+    let ord1 = result.unwrap(coordinator.begin_attempt(mut coord, v2_digest))
+    assert(ord1.attempt == 1 && ord1.target_generation == 2)
+    result.unwrap(owner.stage_candidate(mut o, ord1, take v2, v2_digest, support.accept_code))
+    result.unwrap(owner.close_intake(mut o))
+    let vote1 = result.unwrap(owner.settle_and_migrate(mut o, support.migrate_to_v2))
+    let _ = coordinator.apply_vote(mut coord, vote1)
+    let ack1 = match result.unwrap(owner.observe_decision(mut o)) {
+        AppliedCommit(generation: 2, ack: a) => a,
+        _ => fail("expected commit 1"),
+    }
+    let cert1 = match coordinator.apply_release_ack(mut coord, ack1) {
+        AllReleased(cert: c) => c,
+        _ => fail("expected AllReleased(1)"),
+    }
+    assert(result.unwrap(owner.reclaim_retired(mut o, cert1)))
+
+    // Attempt 2: reversal back to v1 behavior uses fresh attempt=2 and gen=3.
+    let ord2 = result.unwrap(coordinator.begin_attempt(mut coord, rev_digest))
+    assert(ord2.attempt == 2 && ord2.target_generation == 3)
+    result.unwrap(owner.stage_candidate(mut o, ord2, take rev, rev_digest, support.accept_code))
+    result.unwrap(owner.close_intake(mut o))
+    let vote2 = result.unwrap(owner.settle_and_migrate(mut o, support.migrate_to_v1_reversal))
+    let _ = coordinator.apply_vote(mut coord, vote2)
+    let ack2 = match result.unwrap(owner.observe_decision(mut o)) {
+        AppliedCommit(generation: 3, ack: a) => a,
+        _ => fail("expected commit 2"),
+    }
+    let cert2 = match coordinator.apply_release_ack(mut coord, ack2) {
+        AllReleased(cert: c) => c,
+        _ => fail("expected AllReleased(2)"),
+    }
+    assert(result.unwrap(owner.reclaim_retired(mut o, cert2)))
+    assert(owner.generation(o) == 3 && coordinator.commits_published(coord) == 2)
+    let (
+        _ns,
+        out,
+    ) = result
+        .unwrap(code_handle.run_local_step(o, 4u64, bounds.step_byte_limit, bounds.step_step_limit))
+    assert(out.value == 14)
+    Ok(())
+}
+
+// Stale votes, duplicate votes, digest mismatches, wrong group, unknown
+// owners, post-commit abort attempts, and remaining strictly closed across
+// repeated undecided polls / timeouts.
+@test
+fn law_stale_duplicate_votes_and_ambiguity_closure() -> Result[(), ()] {
+    let bounds = support.default_bounds()
+    let v1_a = support.make_v1()
+    let v1_b = support.make_v1()
+    let v1_digest = code_handle.digest(v1_a)
+    let v2_probe = support.make_v2()
+    let v2_digest = code_handle.digest(v2_probe)
+    let v3_probe = support.make_v3()
+    let v3_digest = code_handle.digest(v3_probe)
+
+    let mut coord = result.unwrap(coordinator.new(b"grp-votes", 2, 1, v1_digest, bounds))
+    let gid = coordinator.group_id(coord)
+    let mut o0 = support.new_owner(
+        0,
+        1,
+        take v1_a,
+        v1_digest,
+        support.initial_state(0),
+        bounds,
+        coordinator.reader(coord),
+    )
+    let mut o1 = support.new_owner(
+        1,
+        1,
+        take v1_b,
+        v1_digest,
+        support.initial_state(0),
+        bounds,
+        coordinator.reader(coord),
+    )
+
+    // Attempt 1 aborted by coordinator so we have a real stale attempt ID = 1.
+    let ord1 = result.unwrap(coordinator.begin_attempt(mut coord, v2_digest))
+    assert(ord1.attempt == 1)
+    let _ = result.unwrap(coordinator.abort_pending(mut coord, CoordinatorCancelled))
+    let rel0: types.ControlMessage = ReleaseAck(
+        group_id: gid,
+        owner: 0,
+        attempt: 1,
+        generation: 1,
+        outcome: KeptOld,
+    )
+    let rel1: types.ControlMessage = ReleaseAck(
+        group_id: gid,
+        owner: 1,
+        attempt: 1,
+        generation: 1,
+        outcome: KeptOld,
+    )
+    let _ = coordinator.apply_release_ack(mut coord, rel0)
+    match coordinator.apply_release_ack(mut coord, rel1) {
+        AllReleased(cert: c) => assert(coordinator.cert_attempt(c) == 1),
+        _ => fail("expected AllReleased(1)"),
+    }
+
+    // Attempt 2 begins.
+    let ord2 = result.unwrap(coordinator.begin_attempt(mut coord, v2_digest))
+    assert(ord2.attempt == 2)
+    result
+        .unwrap(owner.stage_candidate(
+        mut o0,
+        ord2,
+        support.make_v2(),
+        v2_digest,
+        support.accept_code,
+    ))
+    result
+        .unwrap(owner.stage_candidate(
+        mut o1,
+        ord2,
+        support.make_v2(),
+        v2_digest,
+        support.accept_code,
+    ))
+    result.unwrap(owner.close_intake(mut o0))
+    result.unwrap(owner.close_intake(mut o1))
+    let vote0 = result.unwrap(owner.settle_and_migrate(mut o0, support.migrate_to_v2))
+    let vote1 = result.unwrap(owner.settle_and_migrate(mut o1, support.migrate_to_v2))
+
+    // Owner 0 votes Ready once.
+    match coordinator.apply_vote(mut coord, vote0) {
+        Recorded(ready_count: 1, required: 2) => (),
+        _ => fail("expected Recorded(1, 2)"),
+    }
+
+    // Duplicate vote from Owner 0 must be rejected and never satisfy quorum.
+    match coordinator.apply_vote(mut coord, vote0) {
+        DuplicateVote => (),
+        _ => fail("expected DuplicateVote"),
+    }
+    assert(coordinator.is_pending(coord))
+    assert(coordinator.commits_published(coord) == 0)
+
+    // Wrong group vote must be rejected.
+    let wrong_grp_v: types.ControlMessage = VoteReady(
+        group_id: types.zero_digest(),
+        owner: 1,
+        attempt: 2,
+        target_digest: v2_digest,
+        frozen_version: 0,
+    )
+    match coordinator.apply_vote(mut coord, wrong_grp_v) {
+        WrongGroup => (),
+        _ => fail("expected WrongGroup"),
+    }
+
+    // Stale vote from attempt 1 must be rejected.
+    let stale_v1: types.ControlMessage = VoteReady(
+        group_id: gid,
+        owner: 1,
+        attempt: 1,
+        target_digest: v2_digest,
+        frozen_version: 0,
+    )
+    match coordinator.apply_vote(mut coord, stale_v1) {
+        StaleAttempt => (),
+        _ => fail("expected StaleAttempt"),
+    }
+
+    // Wrong digest vote must be rejected.
+    let bad_digest_v: types.ControlMessage = VoteReady(
+        group_id: gid,
+        owner: 1,
+        attempt: 2,
+        target_digest: v3_digest,
+        frozen_version: 0,
+    )
+    match coordinator.apply_vote(mut coord, bad_digest_v) {
+        DigestMismatch => (),
+        _ => fail("expected DigestMismatch"),
+    }
+
+    // Out-of-range owner ID must be rejected.
+    let unknown_v: types.ControlMessage = VoteReady(
+        group_id: gid,
+        owner: 9,
+        attempt: 2,
+        target_digest: v2_digest,
+        frozen_version: 0,
+    )
+    match coordinator.apply_vote(mut coord, unknown_v) {
+        UnknownOwner => (),
+        _ => fail("expected UnknownOwner"),
+    }
+
+    // Ambiguity law: across repeated undecided polls / timeouts while Owner 1's
+    // report is missing, Owner 0 remains strictly closed.
+    for _ in 0u64 .. 10 {
+        match result.unwrap(owner.observe_decision(mut o0)) {
+            StillUndecided => (),
+            _ => fail("expected StillUndecided on timeout poll"),
+        }
+        match owner.stage(o0) {
+            Ready => (),
+            _ => fail("expected owner to stay Ready (closed) on ambiguity"),
+        }
+        match owner.admit_work(mut o0, false, 99) {
+            Error(IntakeClosedRetryable) => (),
+            _ => fail("expected intake closed during ambiguity"),
+        }
+    }
+
+    // Legitimate Owner 1 vote arrives -> coordinator publishes Committed ONCE.
+    match coordinator.apply_vote(mut coord, vote1) {
+        QuorumCommitted(generation: 2, version: _) => (),
+        _ => fail("expected QuorumCommitted(2)"),
+    }
+    assert(coordinator.commits_published(coord) == 1)
+
+    // Late VoteRefuse and post-commit abort_pending must be rejected.
+    let late_ref: types.ControlMessage = VoteRefuse(
+        group_id: gid,
+        owner: 1,
+        attempt: 2,
+        target_digest: v2_digest,
+        reason: MigrationFailed,
+    )
+    match coordinator.apply_vote(mut coord, late_ref) {
+        AlreadyDecided => (),
+        _ => fail("expected AlreadyDecided"),
+    }
+    match coordinator.abort_pending(mut coord, CoordinatorCancelled) {
+        Error(AlreadyCommitted) => (),
+        _ => fail("expected AlreadyCommitted"),
+    }
+
+    // Duplicate ReleaseAck must be rejected.
+    let ack0 = match result.unwrap(owner.observe_decision(mut o0)) {
+        AppliedCommit(generation: _, ack: a) => a,
+        _ => fail("expected commit on o0"),
+    }
+    let ack1 = match result.unwrap(owner.observe_decision(mut o1)) {
+        AppliedCommit(generation: _, ack: a) => a,
+        _ => fail("expected commit on o1"),
+    }
+    match coordinator.apply_release_ack(mut coord, ack0) {
+        AckRecorded(ack_count: 1, required: 2) => (),
+        _ => fail("expected AckRecorded(1, 2)"),
+    }
+    match coordinator.apply_release_ack(mut coord, ack0) {
+        DuplicateAck => (),
+        _ => fail("expected DuplicateAck"),
+    }
+    match coordinator.apply_release_ack(mut coord, ack1) {
+        AllReleased(cert: c) => assert(coordinator.cert_attempt(c) == 2),
+        _ => fail("expected AllReleased(2)"),
+    }
+    Ok(())
+}

@@ -1,0 +1,796 @@
+// Laws covering late intake, delayed final-writer effects after dequeue,
+// partial output completion/recovery, exact live one-use ticket identity,
+// bound-writer enforcement, and bounded consumable output cycles.
+
+// Late intake after close and during Ready receives explicit retryable
+// refusal, never admits on the old generation, and post-commit stale tickets
+// cannot finish or stage onto the bound final writer.
+@test
+fn law_late_intake_retryable_refusal_after_close_and_ready() -> Result[(), ()] {
+    let bounds = support.default_bounds()
+    let v1 = support.make_v1()
+    let v1_digest = code_handle.digest(v1)
+    let v2 = support.make_v2()
+    let v2_digest = code_handle.digest(v2)
+
+    let mut coord = result.unwrap(coordinator.new(b"grp-late-a", 1, 1, v1_digest, bounds))
+    let mut o = support.new_owner(
+        0,
+        1,
+        take v1,
+        v1_digest,
+        support.initial_state(0),
+        bounds,
+        coordinator.reader(coord),
+    )
+
+    // Admit & complete one gen-1 item before close.
+    let t0 = result.unwrap(owner.admit_work(mut o, false, 10))
+    let (
+        next0,
+        out0,
+    ) = result
+        .unwrap(code_handle.run_local_step(o, 5u64, bounds.step_byte_limit, bounds.step_step_limit))
+    assert(out0.gen_tag == 1 && out0.value == 15)
+    result.unwrap(owner.finish_call_and_stage_output(mut o, t0, next0, out0, 64))
+    result.unwrap(owner.writer_commit_local(mut o, owner.ticket_effect_id(t0)))
+
+    // Begin attempt, stage v2, and close intake.
+    let order = result.unwrap(coordinator.begin_attempt(mut coord, v2_digest))
+    result.unwrap(owner.stage_candidate(mut o, order, take v2, v2_digest, support.accept_code))
+    result.unwrap(owner.close_intake(mut o))
+    assert(owner.writer_is_staging_closed(o))
+
+    // Late intake during IntakeClosed must refuse retryably.
+    match owner.admit_work(mut o, false, 11) {
+        Error(IntakeClosedRetryable) => (),
+        _ => fail("expected IntakeClosedRetryable during IntakeClosed"),
+    }
+    assert(owner.active_calls(o) == 0)
+
+    // Settle and migrate -> Ready.
+    let vote = result.unwrap(owner.settle_and_migrate(mut o, support.migrate_to_v2))
+    match owner.stage(o) {
+        Ready => (),
+        _ => fail("expected Ready stage"),
+    }
+
+    // Late intake during Ready must still refuse retryably (never reopen after ack).
+    match owner.admit_work(mut o, false, 12) {
+        Error(IntakeClosedRetryable) => (),
+        _ => fail("expected IntakeClosedRetryable during Ready"),
+    }
+
+    // Commit and resume on gen 2.
+    match coordinator.apply_vote(mut coord, vote) {
+        QuorumCommitted(generation: 2, version: _) => (),
+        _ => fail("expected QuorumCommitted"),
+    }
+    match result.unwrap(owner.observe_decision(mut o)) {
+        AppliedCommit(generation: 2, ack: ack) => {
+            match coordinator.apply_release_ack(mut coord, ack) {
+                AllReleased(cert: cert) => assert(coordinator.cert_attempt(cert) == 1),
+                _ => fail("expected AllReleased"),
+            }
+        },
+        _ => fail("expected AppliedCommit"),
+    }
+
+    // Old gen-1 ticket cannot stage or finish after commit.
+    match owner.finish_call_and_stage_output(
+        mut o,
+        t0,
+        support.LedgerState(gen_tag: 1, total: 99, items: 9),
+        support.LedgerOutput(gen_tag: 1, seq: 99, value: 1),
+        32,
+    ) {
+        Error(GenerationMismatch(expected: 2, got: 1)) => (),
+        _ => fail("expected GenerationMismatch for old ticket after commit"),
+    }
+    let rec0 = option.unwrap(owner.writer_take_committed(mut o))
+    assert(rec0.generation == 1 && rec0.payload.value == 15)
+    assert(owner.writer_total_committed(o) == 1)
+    assert(owner.writer_no_old_commit_after_publish(o))
+    Ok(())
+}
+
+// Late intake with a separately bounded wait queue queues up to
+// max_intake_queue, refuses overflow, never runs queued work on the old
+// generation, and drains strictly onto gen 2 after commit.
+@test
+fn law_late_intake_bounded_wait_queue_and_post_commit_drain() -> Result[(), ()] {
+    let bounds = types.ResourceBounds(
+        max_intake_queue: 2,
+        max_in_flight: 4,
+        max_output_slots: 8,
+        max_control_messages: 8,
+        migration_byte_limit: 65536,
+        migration_step_limit: 50000,
+        step_byte_limit: 65536,
+        step_step_limit: 50000,
+    )
+    let v1 = support.make_v1()
+    let v1_digest = code_handle.digest(v1)
+    let v2 = support.make_v2()
+    let v2_digest = code_handle.digest(v2)
+
+    let mut coord = result.unwrap(coordinator.new(b"grp-late-b", 1, 1, v1_digest, bounds))
+    let mut o = support.new_owner(
+        0,
+        1,
+        take v1,
+        v1_digest,
+        support.initial_state(0),
+        bounds,
+        coordinator.reader(coord),
+    )
+
+    let order = result.unwrap(coordinator.begin_attempt(mut coord, v2_digest))
+    result.unwrap(owner.stage_candidate(mut o, order, take v2, v2_digest, support.accept_code))
+    result.unwrap(owner.close_intake(mut o))
+
+    // Queue 2 late work items; 3rd hits explicit wait-queue bound.
+    match owner.admit_work(mut o, true, 7) {
+        Error(QueuedForNextGeneration) => (),
+        _ => fail("expected QueuedForNextGeneration"),
+    }
+    match owner.admit_work(mut o, true, 9) {
+        Error(QueuedForNextGeneration) => (),
+        _ => fail("expected QueuedForNextGeneration"),
+    }
+    match owner.admit_work(mut o, true, 11) {
+        Error(WaitQueueFull) => (),
+        _ => fail("expected WaitQueueFull"),
+    }
+    assert(owner.wait_queue_len(o) == 2)
+    assert(owner.pop_queued_work(mut o) == None)
+
+    let vote = result.unwrap(owner.settle_and_migrate(mut o, support.migrate_to_v2))
+    let _ = coordinator.apply_vote(mut coord, vote)
+    match result.unwrap(owner.observe_decision(mut o)) {
+        AppliedCommit(generation: 2, ack: ack) => {
+            let _ = coordinator.apply_release_ack(mut coord, ack)
+        },
+        _ => fail("expected commit"),
+    }
+
+    // Drain wait queue strictly on gen 2 using step_v2 (* 100).
+    let first_tag = option.unwrap(owner.pop_queued_work(mut o))
+    let second_tag = option.unwrap(owner.pop_queued_work(mut o))
+    assert(first_tag == 7 && second_tag == 9)
+    assert(owner.pop_queued_work(mut o) == None)
+
+    let t1 = result.unwrap(owner.admit_work(mut o, false, first_tag))
+    assert(owner.ticket_generation(t1) == 2)
+    let (
+        ns1,
+        out1,
+    ) = result
+        .unwrap(code_handle.run_local_step(
+        o,
+        first_tag,
+        bounds.step_byte_limit,
+        bounds.step_step_limit,
+    ))
+    assert(out1.gen_tag == 2 && out1.value == 700)
+    result.unwrap(owner.finish_call_and_stage_output(mut o, t1, ns1, out1, 32))
+    result.unwrap(owner.writer_commit_local(mut o, owner.ticket_effect_id(t1)))
+
+    let t2 = result.unwrap(owner.admit_work(mut o, false, second_tag))
+    assert(owner.ticket_generation(t2) == 2)
+    let (
+        ns2,
+        out2,
+    ) = result
+        .unwrap(code_handle.run_local_step(
+        o,
+        second_tag,
+        bounds.step_byte_limit,
+        bounds.step_step_limit,
+    ))
+    assert(out2.gen_tag == 2 && out2.value == 900)
+    result.unwrap(owner.finish_call_and_stage_output(mut o, t2, ns2, out2, 32))
+    result.unwrap(owner.writer_commit_local(mut o, owner.ticket_effect_id(t2)))
+
+    assert(owner.writer_total_committed(o) == 2)
+    assert(owner.writer_no_old_commit_after_publish(o))
+    Ok(())
+}
+
+// Delayed effect after dequeue cannot certify settlement. Even after the call
+// returns and transport dequeues the item, the owner stays closed until local
+// irrevocable acceptance at the bound FinalWriter. Migrated state equals the
+// hand-derived fold over all old-generation acceptances.
+@test
+fn law_delayed_effect_after_dequeue_blocks_settlement_until_final_commit() -> Result[(), ()] {
+    let bounds = support.default_bounds()
+    let v1 = support.make_v1()
+    let v1_digest = code_handle.digest(v1)
+    let v2 = support.make_v2()
+    let v2_digest = code_handle.digest(v2)
+
+    let mut coord = result.unwrap(coordinator.new(b"grp-delay", 1, 1, v1_digest, bounds))
+    let mut o = support.new_owner(
+        0,
+        1,
+        take v1,
+        v1_digest,
+        support.initial_state(0),
+        bounds,
+        coordinator.reader(coord),
+    )
+
+    // Test-side history log of consumed committed outputs.
+    let mut observed_history: List[writer.CommittedRecord[support.LedgerOutput]] = list.new()
+
+    // Update #1 completes before close: input 3 -> +13 (total=13, version=1).
+    let t_pre = result.unwrap(owner.admit_work(mut o, false, 1))
+    let (
+        s_pre,
+        out_pre,
+    ) = result
+        .unwrap(code_handle.run_local_step(o, 3u64, bounds.step_byte_limit, bounds.step_step_limit))
+    result.unwrap(owner.finish_call_and_stage_output(mut o, t_pre, s_pre, out_pre, 64))
+    result.unwrap(owner.writer_commit_local(mut o, owner.ticket_effect_id(t_pre)))
+    list.push(mut observed_history, option.unwrap(owner.writer_take_committed(mut o)))
+
+    // Update #2 is admitted before close and stays running across staging + close.
+    let ticket = result.unwrap(owner.admit_work(mut o, false, 2))
+    let order = result.unwrap(coordinator.begin_attempt(mut coord, v2_digest))
+    result.unwrap(owner.stage_candidate(mut o, order, take v2, v2_digest, support.accept_code))
+    result.unwrap(owner.close_intake(mut o))
+
+    // Call still running -> settlement must refuse with CallsStillRunning(1).
+    match owner.settle_and_migrate(mut o, support.migrate_to_v2) {
+        Error(CallsStillRunning(1)) => (),
+        _ => fail("expected CallsStillRunning(1)"),
+    }
+
+    // Update #2 finishes (input 4 -> +14, total=27, version=2) and stages at bound FinalWriter.
+    let (
+        next_s,
+        out,
+    ) = result
+        .unwrap(code_handle.run_local_step(o, 4u64, bounds.step_byte_limit, bounds.step_step_limit))
+    result.unwrap(owner.finish_call_and_stage_output(mut o, ticket, next_s, out, 128))
+    assert(owner.active_calls(o) == 0)
+    assert(owner.writer_is_staging_closed(o))
+    match owner.settle_and_migrate(mut o, support.migrate_to_v2) {
+        Error(EffectsUnsettled(1)) => (),
+        _ => fail("expected EffectsUnsettled(1) while Queued"),
+    }
+
+    // Consumer dequeues from transport -> Dequeued, not yet committed.
+    result.unwrap(owner.writer_mark_dequeued(mut o, owner.ticket_effect_id(ticket)))
+    match owner.writer_effect_stage(o, owner.ticket_effect_id(ticket)) {
+        Some(Dequeued) => (),
+        _ => fail("expected Dequeued stage"),
+    }
+    assert(owner.writer_unsettled_for_generation(o, 1) == 1)
+
+    // Dequeue must never certify settlement or allow commit.
+    match owner.settle_and_migrate(mut o, support.migrate_to_v2) {
+        Error(EffectsUnsettled(1)) => (),
+        _ => fail("expected EffectsUnsettled(1) after Dequeued"),
+    }
+    match owner.stage(o) {
+        IntakeClosed => (),
+        _ => fail("expected IntakeClosed"),
+    }
+    assert(coordinator.is_pending(coord))
+    assert(coordinator.current_generation(coord) == 1)
+
+    // Delayed effect commits irrevocably at the bound FinalWriter.
+    result.unwrap(owner.writer_commit_local(mut o, owner.ticket_effect_id(ticket)))
+    list.push(mut observed_history, option.unwrap(owner.writer_take_committed(mut o)))
+    assert(owner.writer_is_generation_settled(o, 1))
+
+    // Settlement and migration freeze the final state (total=27, version=2).
+    let vote = result.unwrap(owner.settle_and_migrate(mut o, support.migrate_to_v2))
+    match vote {
+        VoteReady(group_id: _, owner: 0, attempt: 1, target_digest: _, frozen_version: 2) => (),
+        _ => fail("expected VoteReady with frozen_version 2"),
+    }
+    let _ = coordinator.apply_vote(mut coord, vote)
+    match result.unwrap(owner.observe_decision(mut o)) {
+        AppliedCommit(generation: 2, ack: ack) => {
+            let _ = coordinator.apply_release_ack(mut coord, ack)
+        },
+        _ => fail("expected AppliedCommit"),
+    }
+
+    // Hand-derived fold oracle over all old-generation acceptances:
+    // (3+10)=13 + (4+10)=14 => sum=27, items=2, frozen_version=2 => migrated total=2027.
+    let mut hand_sum: u64 = 0
+    for i in 0u64 .. list.len(observed_history) {
+        let rec = view observed_history[i]
+        if rec.generation == 1 {
+            hand_sum += rec.payload.value
+        }
+    }
+    let st = option.unwrap(owner.active_state(o))
+    assert(hand_sum == 27)
+    assert(st.gen_tag == 2 && st.total == hand_sum + 2 * 1000 && st.items == 2)
+    assert(owner.writer_no_old_commit_after_publish(o))
+    Ok(())
+}
+
+// Partial output cannot settle early and cannot be silently aborted; it must
+// either complete to CommittedLocal or enter explicit recovery.
+@test
+fn law_partial_output_must_complete_or_enter_recovery_before_commit() -> Result[(), ()] {
+    let bounds = support.default_bounds()
+    let v1 = support.make_v1()
+    let v1_digest = code_handle.digest(v1)
+    let v2 = support.make_v2()
+    let v2_digest = code_handle.digest(v2)
+
+    let mut coord = result.unwrap(coordinator.new(b"grp-partial", 1, 1, v1_digest, bounds))
+    let mut o = support.new_owner(
+        0,
+        1,
+        take v1,
+        v1_digest,
+        support.initial_state(0),
+        bounds,
+        coordinator.reader(coord),
+    )
+
+    // Admit two gen-1 calls and stage both outputs (100 bytes each).
+    let t1 = result.unwrap(owner.admit_work(mut o, false, 1))
+    let (
+        s1,
+        out1,
+    ) = result
+        .unwrap(code_handle.run_local_step(o, 2u64, bounds.step_byte_limit, bounds.step_step_limit))
+    result.unwrap(owner.finish_call_and_stage_output(mut o, t1, s1, out1, 100))
+
+    let t2 = result.unwrap(owner.admit_work(mut o, false, 2))
+    let (
+        s2,
+        out2,
+    ) = result
+        .unwrap(code_handle.run_local_step(o, 3u64, bounds.step_byte_limit, bounds.step_step_limit))
+    result.unwrap(owner.finish_call_and_stage_output(mut o, t2, s2, out2, 100))
+
+    let eid1 = owner.ticket_effect_id(t1)
+    let eid2 = owner.ticket_effect_id(t2)
+
+    // Both begin partial transmission (40/100 bytes written).
+    result.unwrap(owner.writer_mark_dequeued(mut o, eid1))
+    result.unwrap(owner.writer_mark_dequeued(mut o, eid2))
+    match result.unwrap(owner.writer_write_partial(mut o, eid1, 40)) {
+        PartiallyTransmitted(written: 40, total: 100) => (),
+        _ => fail("expected PartiallyTransmitted(40, 100)"),
+    }
+    match result.unwrap(owner.writer_write_partial(mut o, eid2, 40)) {
+        PartiallyTransmitted(written: 40, total: 100) => (),
+        _ => fail("expected PartiallyTransmitted(40, 100)"),
+    }
+
+    // Begin attempt, stage v2, close intake.
+    let order = result.unwrap(coordinator.begin_attempt(mut coord, v2_digest))
+    result.unwrap(owner.stage_candidate(mut o, order, take v2, v2_digest, support.accept_code))
+    result.unwrap(owner.close_intake(mut o))
+
+    // Both partially transmitted effects block settlement.
+    match owner.settle_and_migrate(mut o, support.migrate_to_v2) {
+        Error(EffectsUnsettled(2)) => (),
+        _ => fail("expected EffectsUnsettled(2)"),
+    }
+
+    // Silent abort of a partially transmitted effect must be refused.
+    match owner.writer_abort_before_commit(mut o, eid2) {
+        Error(AlreadyPartiallyTransmitted(written: 40, total: 100)) => (),
+        _ => fail("expected AlreadyPartiallyTransmitted"),
+    }
+    // Oversized write chunk must be refused.
+    match owner.writer_write_partial(mut o, eid1, 61) {
+        Error(ChunkExceedsRemaining(remaining: 60, chunk: 61)) => (),
+        _ => fail("expected ChunkExceedsRemaining"),
+    }
+
+    // Effect 1 completes remaining 60 bytes -> CommittedLocal. Effect 2 still unsettled.
+    match result.unwrap(owner.writer_write_partial(mut o, eid1, 60)) {
+        CommittedLocal => (),
+        _ => fail("expected CommittedLocal"),
+    }
+    match owner.settle_and_migrate(mut o, support.migrate_to_v2) {
+        Error(EffectsUnsettled(1)) => (),
+        _ => fail("expected EffectsUnsettled(1)"),
+    }
+
+    // Effect 2 cannot finish -> explicitly enters recovery.
+    result.unwrap(owner.writer_enter_recovery(mut o, eid2, "sink write stalled at 40/100"))
+    match owner.writer_effect_stage(o, eid2) {
+        Some(EnteredRecovery) => (),
+        _ => fail("expected EnteredRecovery"),
+    }
+    let rec = option.unwrap(owner.writer_take_recovery(mut o))
+    assert(rec.effect_id == eid2 && rec.written == 40 && rec.total == 100)
+
+    // All old-gen effects reached a terminal outcome -> settle, migrate, commit.
+    assert(owner.writer_is_generation_settled(o, 1))
+    let vote = result.unwrap(owner.settle_and_migrate(mut o, support.migrate_to_v2))
+    let _ = coordinator.apply_vote(mut coord, vote)
+    match result.unwrap(owner.observe_decision(mut o)) {
+        AppliedCommit(generation: 2, ack: ack) => {
+            let _ = coordinator.apply_release_ack(mut coord, ack)
+        },
+        _ => fail("expected commit"),
+    }
+
+    assert(owner.writer_total_committed(o) == 1)
+    assert(owner.writer_total_recoveries(o) == 1)
+    assert(owner.writer_no_old_commit_after_publish(o))
+    Ok(())
+}
+
+// Adversarial law: exact live one-use ticket identity.
+// (a) Completing or aborting ticket A twice is refused on the 2nd call and
+//     never certifies live ticket B done.
+// (b) Presenting another owner's same-generation ticket or another group's
+//     same-owner-id ticket is refused.
+@test
+fn law_adversarial_live_ticket_double_use_and_cross_owner_refusal() -> Result[(), ()] {
+    let bounds = support.default_bounds()
+    let v1_a = support.make_v1()
+    let v1_b = support.make_v1()
+    let v1_c = support.make_v1()
+    let v1_digest = code_handle.digest(v1_a)
+    let v2_a = support.make_v2()
+    let v2_digest = code_handle.digest(v2_a)
+
+    let mut coord_alpha = result
+        .unwrap(coordinator.new(b"grp-ticket-alpha", 2, 1, v1_digest, bounds))
+    let coord_beta = result.unwrap(coordinator.new(b"grp-ticket-beta", 1, 1, v1_digest, bounds))
+
+    let mut o0 = support.new_owner(
+        0,
+        1,
+        take v1_a,
+        v1_digest,
+        support.initial_state(0),
+        bounds,
+        coordinator.reader(coord_alpha),
+    )
+    let mut o1 = support.new_owner(
+        1,
+        1,
+        take v1_b,
+        v1_digest,
+        support.initial_state(0),
+        bounds,
+        coordinator.reader(coord_alpha),
+    )
+    let mut o_other_grp = support.new_owner(
+        0,
+        1,
+        take v1_c,
+        v1_digest,
+        support.initial_state(0),
+        bounds,
+        coordinator.reader(coord_beta),
+    )
+
+    // Admit A and B on Owner 0, plus cross-owner ticket X on Owner 1 and
+    // cross-group ticket Y on o_other_grp (all on generation 1!).
+    let t_a = result.unwrap(owner.admit_work(mut o0, false, 1))
+    let t_b = result.unwrap(owner.admit_work(mut o0, false, 2))
+    let t_x = result.unwrap(owner.admit_work(mut o1, false, 3))
+    let t_y = result.unwrap(owner.admit_work(mut o_other_grp, false, 4))
+    assert(owner.active_calls(o0) == 2)
+    assert(owner.is_ticket_live(o0, t_a) && owner.is_ticket_live(o0, t_b))
+    assert(!owner.is_ticket_live(o0, t_x) && !owner.is_ticket_live(o0, t_y))
+
+    // Cross-owner ticket X presented to Owner 0 must be refused across ALL paths.
+    let (
+        s_tmp,
+        out_tmp,
+    ) = result
+        .unwrap(code_handle.run_local_step(
+        o0,
+        1u64,
+        bounds.step_byte_limit,
+        bounds.step_step_limit,
+    ))
+    match owner.finish_call_and_stage_output(mut o0, t_x, s_tmp, out_tmp, 16) {
+        Error(TicketWrongOwner(expected: 0, got: 1)) => (),
+        _ => fail("expected TicketWrongOwner on stage path"),
+    }
+    match owner.finish_call_without_output(mut o0, t_x, s_tmp) {
+        Error(TicketWrongOwner(expected: 0, got: 1)) => (),
+        _ => fail("expected TicketWrongOwner on no-output path"),
+    }
+    match owner.abort_call(mut o0, t_x) {
+        Error(TicketWrongOwner(expected: 0, got: 1)) => (),
+        _ => fail("expected TicketWrongOwner on abort path"),
+    }
+
+    // Cross-group ticket Y (same owner_id 0, same generation 1!) must be refused.
+    match owner.finish_call_without_output(mut o0, t_y, s_tmp) {
+        Error(TicketWrongGroup) => (),
+        _ => fail("expected TicketWrongGroup"),
+    }
+    match owner.abort_call(mut o0, t_y) {
+        Error(TicketWrongGroup) => (),
+        _ => fail("expected TicketWrongGroup on abort"),
+    }
+    assert(owner.active_calls(o0) == 2)
+
+    // Complete A once -> succeeds, consumes A, leaves B live.
+    result.unwrap(owner.finish_call_and_stage_output(mut o0, t_a, s_tmp, out_tmp, 16))
+    result.unwrap(owner.writer_commit_local(mut o0, owner.ticket_effect_id(t_a)))
+    assert(owner.active_calls(o0) == 1)
+    assert(!owner.is_ticket_live(o0, t_a) && owner.is_ticket_live(o0, t_b))
+
+    // Attempting to complete OR abort A a second time must be refused and NEVER certify B done!
+    match owner.finish_call_and_stage_output(mut o0, t_a, s_tmp, out_tmp, 16) {
+        Error(TicketNotLive(_)) => (),
+        _ => fail("expected TicketNotLive on double complete with output"),
+    }
+    match owner.finish_call_without_output(mut o0, t_a, s_tmp) {
+        Error(TicketNotLive(_)) => (),
+        _ => fail("expected TicketNotLive on double complete without output"),
+    }
+    match owner.abort_call(mut o0, t_a) {
+        Error(TicketNotLive(_)) => (),
+        _ => fail("expected TicketNotLive on abort after complete"),
+    }
+    assert(owner.active_calls(o0) == 1 && owner.is_ticket_live(o0, t_b))
+
+    // Double-abort check: admit C alongside live B, abort C twice -> B stays live!
+    let t_c = result.unwrap(owner.admit_work(mut o0, false, 5))
+    assert(owner.active_calls(o0) == 2)
+    result.unwrap(owner.abort_call(mut o0, t_c))
+    assert(owner.active_calls(o0) == 1 && !owner.is_ticket_live(o0, t_c))
+    match owner.abort_call(mut o0, t_c) {
+        Error(TicketNotLive(_)) => (),
+        _ => fail("expected TicketNotLive on double abort"),
+    }
+    assert(owner.active_calls(o0) == 1 && owner.is_ticket_live(o0, t_b))
+
+    // Even after staging + closing intake, settlement MUST still refuse because B is live!
+    let order = result.unwrap(coordinator.begin_attempt(mut coord_alpha, v2_digest))
+    result.unwrap(owner.stage_candidate(mut o0, order, take v2_a, v2_digest, support.accept_code))
+    result.unwrap(owner.close_intake(mut o0))
+    match owner.settle_and_migrate(mut o0, support.migrate_to_v2) {
+        Error(CallsStillRunning(1)) => (),
+        _ => fail("expected CallsStillRunning(1) while B is still live"),
+    }
+
+    // Complete B -> now settlement succeeds.
+    result.unwrap(owner.finish_call_without_output(mut o0, t_b, s_tmp))
+    assert(owner.active_calls(o0) == 0 && owner.writer_is_staging_closed(o0))
+    let _ = result.unwrap(owner.settle_and_migrate(mut o0, support.migrate_to_v2))
+    result.unwrap(owner.abort_call(mut o1, t_x))
+    result.unwrap(owner.abort_call(mut o_other_grp, t_y))
+    Ok(())
+}
+
+// Adversarial law: bound FinalWriter cannot be substituted with another owner's
+// empty writer, and staging seals once closed and live pre-close tickets drain.
+@test
+fn law_adversarial_bound_writer_prevents_substitution_and_late_staging() -> Result[(), ()] {
+    let bounds = support.default_bounds()
+    let v1_a = support.make_v1()
+    let v1_b = support.make_v1()
+    let v1_digest = code_handle.digest(v1_a)
+    let v2_a = support.make_v2()
+    let v2_b = support.make_v2()
+    let v2_digest = code_handle.digest(v2_a)
+
+    let mut coord = result.unwrap(coordinator.new(b"grp-bound-w", 2, 1, v1_digest, bounds))
+    let mut o0 = support.new_owner(
+        0,
+        1,
+        take v1_a,
+        v1_digest,
+        support.initial_state(0),
+        bounds,
+        coordinator.reader(coord),
+    )
+    let mut o1 = support.new_owner(
+        1,
+        1,
+        take v1_b,
+        v1_digest,
+        support.initial_state(0),
+        bounds,
+        coordinator.reader(coord),
+    )
+
+    // Owner 0 stages a delayed effect on its bound FinalWriter; Owner 1 stays idle/empty.
+    let t0 = result.unwrap(owner.admit_work(mut o0, false, 1))
+    let (
+        s0,
+        out0,
+    ) = result
+        .unwrap(code_handle.run_local_step(
+        o0,
+        9u64,
+        bounds.step_byte_limit,
+        bounds.step_step_limit,
+    ))
+    result.unwrap(owner.finish_call_and_stage_output(mut o0, t0, s0, out0, 32))
+    result.unwrap(owner.writer_mark_dequeued(mut o0, owner.ticket_effect_id(t0)))
+
+    let order = result.unwrap(coordinator.begin_attempt(mut coord, v2_digest))
+    result.unwrap(owner.stage_candidate(mut o0, order, take v2_a, v2_digest, support.accept_code))
+    result.unwrap(owner.stage_candidate(mut o1, order, take v2_b, v2_digest, support.accept_code))
+    result.unwrap(owner.close_intake(mut o0))
+    result.unwrap(owner.close_intake(mut o1))
+
+    // Staging is sealed on both bound writers since neither has running calls.
+    assert(owner.writer_is_staging_closed(o0) && owner.writer_is_staging_closed(o1))
+
+    // Owner 1 settles its own empty writer; Owner 0 MUST fail on its own bound delayed writer.
+    let v1_vote = result.unwrap(owner.settle_and_migrate(mut o1, support.migrate_to_v2))
+    match owner.settle_and_migrate(mut o0, support.migrate_to_v2) {
+        Error(EffectsUnsettled(1)) => (),
+        _ => fail("expected Owner 0 to fail on its own bound delayed writer"),
+    }
+
+    // Attempting late staging on Ready Owner 1 is strictly refused.
+    match owner.finish_call_and_stage_output(mut o1, t0, s0, out0, 32) {
+        Error(WrongStage) => (),
+        _ => fail("expected WrongStage on Ready owner"),
+    }
+
+    // Commit Owner 0's bound effect -> now Owner 0 settles and group commits.
+    result.unwrap(owner.writer_commit_local(mut o0, owner.ticket_effect_id(t0)))
+    let v0_vote = result.unwrap(owner.settle_and_migrate(mut o0, support.migrate_to_v2))
+    let _ = coordinator.apply_vote(mut coord, v1_vote)
+    match coordinator.apply_vote(mut coord, v0_vote) {
+        QuorumCommitted(generation: 2, version: _) => (),
+        _ => fail("expected QuorumCommitted(2)"),
+    }
+    assert(owner.writer_no_old_commit_after_publish(o0))
+    Ok(())
+}
+
+// Bounded, consumable output ownership across 20 repeated cycles strictly above
+// `max_output_slots = 3`, proving slot reuse, zero unbounded growth, and
+// pre-mutation backpressure refusal without corrupting owner state or ticket.
+@test
+fn law_bounded_consumable_output_cycles_above_capacity_and_backpressure() -> Result[(), ()] {
+    let valid = support.default_bounds()
+    match types.validate_bounds(0, valid) {
+        Error(EmptyGroup) => (),
+        _ => fail("expected EmptyGroup"),
+    }
+    let zero_if = types.ResourceBounds(
+        max_intake_queue: 0,
+        max_in_flight: 0,
+        max_output_slots: 1,
+        max_control_messages: 1,
+        migration_byte_limit: 1024,
+        migration_step_limit: 100,
+        step_byte_limit: 1024,
+        step_step_limit: 100,
+    )
+    match types.validate_bounds(1, zero_if) {
+        Error(ZeroInFlight) => (),
+        _ => fail("expected ZeroInFlight"),
+    }
+
+    // Tight capacity: only 3 output slots and 2 in-flight calls.
+    let tight = types.ResourceBounds(
+        max_intake_queue: 1,
+        max_in_flight: 2,
+        max_output_slots: 3,
+        max_control_messages: 4,
+        migration_byte_limit: 65536,
+        migration_step_limit: 50000,
+        step_byte_limit: 65536,
+        step_step_limit: 50000,
+    )
+    let v1 = support.make_v1()
+    let v1_digest = code_handle.digest(v1)
+    let coord = result.unwrap(coordinator.new(b"grp-bounded", 1, 1, v1_digest, tight))
+    let mut o = support.new_owner(
+        0,
+        1,
+        take v1,
+        v1_digest,
+        support.initial_state(0),
+        tight,
+        coordinator.reader(coord),
+    )
+
+    // Phase A: Fill all 3 slots (2 committed buffered + 1 pending) -> 4th refuses
+    // BEFORE mutating state or consuming the ticket!
+    for k in 1u64 .. 4 {
+        let tk = result.unwrap(owner.admit_work(mut o, false, k))
+        let (
+            sk,
+            outk,
+        ) = result
+            .unwrap(code_handle.run_local_step(o, k, tight.step_byte_limit, tight.step_step_limit))
+        result.unwrap(owner.finish_call_and_stage_output(mut o, tk, sk, outk, 32))
+        if k < 3 {
+            result.unwrap(owner.writer_commit_local(mut o, owner.ticket_effect_id(tk)))
+        }
+    }
+    assert(owner.state_version(o) == 3)
+    assert(owner.writer_committed_buffered(o) == 2)
+    assert(owner.writer_unsettled_for_generation(o, 1) == 1)
+
+    // 4th staging attempt hits backpressure (2 buffered committed + 1 pending == 3 == max_output_slots).
+    let t4 = result.unwrap(owner.admit_work(mut o, false, 4))
+    let (
+        s4,
+        out4,
+    ) = result
+        .unwrap(code_handle.run_local_step(o, 4u64, tight.step_byte_limit, tight.step_step_limit))
+    match owner.finish_call_and_stage_output(mut o, t4, s4, out4, 32) {
+        Error(WriterRefused(OutputBoundExceeded)) => (),
+        _ => fail("expected WriterRefused(OutputBoundExceeded) when bounded ring is full"),
+    }
+    // State version unchanged AND ticket t4 is still live!
+    assert(owner.state_version(o) == 3)
+    assert(owner.is_ticket_live(o, t4))
+
+    // Drain 1 committed output -> frees 1 slot -> exact same live ticket t4 now succeeds!
+    let mut drained_total: u64 = 0
+    let mut drained_sum: u64 = 0
+    let first_rec = option.unwrap(owner.writer_take_committed(mut o))
+    drained_total += 1
+    drained_sum += first_rec.payload.value
+
+    result.unwrap(owner.finish_call_and_stage_output(mut o, t4, s4, out4, 32))
+    assert(owner.state_version(o) == 4 && !owner.is_ticket_live(o, t4))
+
+    // Commit and drain remaining buffered entries before Phase B.
+    result.unwrap(owner.writer_commit_local(mut o, 3))
+    result.unwrap(owner.writer_commit_local(mut o, owner.ticket_effect_id(t4)))
+    loop {
+        match owner.writer_take_committed(mut o) {
+            Some(rec) => {
+                drained_total += 1
+                drained_sum += rec.payload.value
+            },
+            None => break,
+        }
+    }
+    assert(drained_total == 4)
+
+    // Phase B: Run 16 more cycles (total 20 cycles >> max_output_slots=3),
+    // alternating local commit and explicit recovery, always consuming outputs.
+    for i in 5u64 .. 21 {
+        let ti = result.unwrap(owner.admit_work(mut o, false, i))
+        let (
+            si,
+            outi,
+        ) = result
+            .unwrap(code_handle.run_local_step(o, i, tight.step_byte_limit, tight.step_step_limit))
+        result.unwrap(owner.finish_call_and_stage_output(mut o, ti, si, outi, 40))
+        let eid = owner.ticket_effect_id(ti)
+        if i % 5 == 0 {
+            result.unwrap(owner.writer_mark_dequeued(mut o, eid))
+            let _ = result.unwrap(owner.writer_write_partial(mut o, eid, 10))
+            result.unwrap(owner.writer_enter_recovery(mut o, eid, "synthetic partial stall"))
+            let rrec = option.unwrap(owner.writer_take_recovery(mut o))
+            drained_total += 1
+            drained_sum += rrec.payload.value
+        } else {
+            result.unwrap(owner.writer_commit_local(mut o, eid))
+            let crec = option.unwrap(owner.writer_take_committed(mut o))
+            drained_total += 1
+            drained_sum += crec.payload.value
+        }
+        // Hard bound invariant at every cycle: never exceeds max_output_slots = 3!
+        assert(owner.writer_pending_slots_allocated(o) <= 3)
+        assert(owner.writer_committed_buffered(o) <= 3)
+        assert(owner.writer_recovery_buffered(o) <= 3)
+    }
+
+    // All 20 cycles accounted for; sum of (1..=20) + 20*10 = 210 + 200 = 410.
+    assert(drained_total == 20 && drained_sum == 410)
+    assert(owner.writer_total_committed(o) + owner.writer_total_recoveries(o) == 20)
+    assert(owner.writer_pending_slots_allocated(o) <= 3)
+    assert(owner.writer_committed_buffered(o) == 0 && owner.writer_recovery_buffered(o) == 0)
+    let final_st = option.unwrap(owner.active_state(o))
+    assert(final_st.total == 410 && final_st.items == 20)
+    Ok(())
+}

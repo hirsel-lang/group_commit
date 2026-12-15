@@ -1,0 +1,479 @@
+// Single-coordinator once-publication & certificate-minting release gate over
+// `posted` and bounded `conn`.
+//
+// Enforces:
+// - Fixed membership and deterministic `group_id` frozen at creation.
+// - Monotonic non-reusable attempt IDs (reversals require a fresh attempt).
+// - Strict vote validation: rejects wrong group, unknown owners, stale
+//   attempts, digest mismatches, duplicate votes and post-decision votes.
+// - Publish once: commits only after every required owner has acknowledged once
+//   for the active (group_id, attempt, target_digest); aborts cleanly on any
+//   pre-decision refusal.
+// - Release gate: mints an opaque `ReleaseCertificate` bound to
+//   (group_id, attempt, generation, decision_digest) ONLY after all
+//   participating owners acknowledge the published decision (and rejects
+//   `KeptOld` after `Committed`).
+
+// Opaque cross-unit certificate minted exclusively by `Coordinator` once all
+// participating owners have acknowledged a decision. Required by
+// `owner.reclaim_retired` to reclaim retired handles and state.
+pub opaque type ReleaseCertificate: key + shareable + cross {
+    group_id: Inline[u8, 32],
+    attempt: u64,
+    generation: u64,
+    decision_digest: Inline[u8, 32]
+}
+
+pub fn cert_group_id(cert: ReleaseCertificate) -> Inline[u8, 32] noalloc {
+    cert.group_id
+}
+
+pub fn cert_attempt(cert: ReleaseCertificate) -> u64 noalloc {
+    cert.attempt
+}
+
+pub fn cert_generation(cert: ReleaseCertificate) -> u64 noalloc {
+    cert.generation
+}
+
+pub fn cert_decision_digest(cert: ReleaseCertificate) -> Inline[u8, 32] noalloc {
+    cert.decision_digest
+}
+
+pub type ReleaseStatus: key + shareable + cross =
+    AckRecorded(ack_count: u32, required: u32)
+    | AllReleased(cert: ReleaseCertificate)
+    | WrongGroup
+    | UnknownOwner
+    | StaleAttempt
+    | DuplicateAck
+    | NotAwaitingRelease
+    | InvalidPostCommitOutcome
+    | GenerationMismatch
+    | UnexpectedControlKind
+
+type CoordPhase: key + shareable + cross = Idle | Pending | AwaitingRelease(committed: bool)
+
+pub opaque resource type Coordinator {
+    group_id: Inline[u8, 32],
+    member_count: u32,
+    bounds: types.ResourceBounds,
+    generation: u64,
+    attempt: u64,
+    target_generation: u64,
+    target_digest: Inline[u8, 32],
+    phase: CoordPhase,
+    votes_seen: List[bool],
+    ready_count: u32,
+    release_seen: List[bool],
+    release_count: u32,
+    last_release_cert: Option[ReleaseCertificate],
+    commits_published: u64,
+    aborts_published: u64,
+    publisher: Publisher[types.EpochSnapshot],
+    master_reader: Reader[types.EpochSnapshot]
+}
+
+pub fn new(
+    group_label: Bytes,
+    member_count: u32,
+    initial_generation: u64,
+    initial_digest: Inline[u8, 32],
+    bounds: types.ResourceBounds,
+) -> Result[Coordinator, types.CoordError] {
+    match types.validate_bounds(member_count, bounds) {
+        Error(e) => return Error(InvalidConfig(e)),
+        Ok(()) => (),
+    }
+    let gid = types.compute_group_id(group_label, member_count, initial_generation, initial_digest)
+    let init_snap = types.EpochSnapshot(
+        group_id: gid,
+        generation: initial_generation,
+        attempt: 0,
+        target_generation: initial_generation,
+        target_digest: initial_digest,
+        member_count: member_count,
+        decision: Idle,
+        abort_reason: None,
+    )
+    let first = shared.new(init_snap)
+    let (pub_handle, rdr_handle) = posted.new(take first)
+    let n: u64 = int.widen(member_count)
+    let mut votes_seen: List[bool] = list.with_capacity(n)
+    let mut release_seen: List[bool] = list.with_capacity(n)
+    for _ in 0u64 .. n {
+        list.push(mut votes_seen, false)
+        list.push(mut release_seen, false)
+    }
+    match Coordinator(
+        group_id: gid,
+        member_count: member_count,
+        bounds: bounds,
+        generation: initial_generation,
+        attempt: 0,
+        target_generation: initial_generation,
+        target_digest: initial_digest,
+        phase: Idle,
+        votes_seen: take votes_seen,
+        ready_count: 0,
+        release_seen: take release_seen,
+        release_count: 0,
+        last_release_cert: None,
+        commits_published: 0,
+        aborts_published: 0,
+        publisher: take pub_handle,
+        master_reader: take rdr_handle,
+    ) {
+        Ok(take coord) => Ok(take coord),
+        Error((cap, _)) => Error(CapacityExhausted(cap.requested)),
+    }
+}
+
+pub fn group_id(c: Coordinator) -> Inline[u8, 32] noalloc {
+    c.group_id
+}
+
+// Clone a wait-free cross-unit Reader handle for a participating owner.
+pub fn reader(c: Coordinator) -> Reader[types.EpochSnapshot] noalloc {
+    posted.reader(c.master_reader)
+}
+
+// Open a bounded cross-unit control channel sized explicitly by `bounds`.
+pub fn open_control_channel(
+    bounds: types.ResourceBounds,
+) -> Result[(Client[types.ControlMessage], Inbox[types.ControlMessage]), Capacity] {
+    conn.new(bounds.max_control_messages, bytes 0)
+}
+
+pub fn member_count(c: Coordinator) -> u32 noalloc {
+    c.member_count
+}
+
+pub fn current_generation(c: Coordinator) -> u64 noalloc {
+    c.generation
+}
+
+pub fn current_attempt(c: Coordinator) -> u64 noalloc {
+    c.attempt
+}
+
+pub fn commits_published(c: Coordinator) -> u64 noalloc {
+    c.commits_published
+}
+
+pub fn aborts_published(c: Coordinator) -> u64 noalloc {
+    c.aborts_published
+}
+
+pub fn is_idle(c: Coordinator) -> bool noalloc {
+    c.phase == Idle
+}
+
+pub fn is_pending(c: Coordinator) -> bool noalloc {
+    c.phase == Pending
+}
+
+pub fn is_released(c: Coordinator) -> bool noalloc {
+    c.phase == Idle
+}
+
+// Return the minted ReleaseCertificate for `attempt` iff all required release
+// acknowledgements for that attempt have been collected.
+pub fn release_certificate(c: Coordinator, attempt: u64) -> Option[ReleaseCertificate] noalloc {
+    match c.last_release_cert {
+        Some(cert) => {
+            if cert.attempt == attempt {
+                Some(cert)
+            } else {
+                None
+            }
+        },
+        None => None,
+    }
+}
+
+pub fn snapshot(c: Coordinator) -> posted.Posted[types.EpochSnapshot] noalloc {
+    posted.read(c.master_reader)
+}
+
+fn reset_flags(mut flags: List[bool]) noalloc {
+    let len = list.len(flags)
+    for i in 0u64 .. len {
+        let _ = list.set(mut flags, i, false)
+    }
+}
+
+// Start a new coordinated replacement attempt with a strictly fresh attempt ID.
+// Refuses while an attempt is still Pending or AwaitingRelease.
+pub fn begin_attempt(
+    mut c: Coordinator,
+    target_digest: Inline[u8, 32],
+) -> Result[types.PrepareOrder, types.CoordError] {
+    match c.phase {
+        Pending => return Error(AttemptAlreadyActive),
+        AwaitingRelease(committed: _) => return Error(AwaitingReleaseAcks),
+        Idle => (),
+    }
+    let next_attempt = c.attempt + 1
+    let next_gen = c.generation + 1
+    c.attempt = next_attempt
+    c.target_generation = next_gen
+    c.target_digest = target_digest
+    c.phase = Pending
+    c.ready_count = 0
+    c.release_count = 0
+    reset_flags(mut c.votes_seen)
+    reset_flags(mut c.release_seen)
+    let pending_snap = types.EpochSnapshot(
+        group_id: c.group_id,
+        generation: c.generation,
+        attempt: next_attempt,
+        target_generation: next_gen,
+        target_digest: target_digest,
+        member_count: c.member_count,
+        decision: Pending,
+        abort_reason: None,
+    )
+    let _ = posted.publish(c.publisher, shared.new(pending_snap))
+    Ok(types.PrepareOrder(
+        group_id: c.group_id,
+        attempt: next_attempt,
+        target_generation: next_gen,
+        target_digest: target_digest,
+    ))
+}
+
+// Process a VoteReady or VoteRefuse control message.
+// Rejects wrong group, unknown owners, stale attempts, digest mismatches,
+// duplicates and post-decision messages without altering quorum or re-publishing.
+pub fn apply_vote(mut c: Coordinator, msg: types.ControlMessage) -> types.VoteStatus {
+    match msg {
+        VoteReady(
+            group_id: gid,
+            owner: owner,
+            attempt: att,
+            target_digest: digest,
+            frozen_version: _,
+        ) => {
+            if gid != c.group_id {
+                return WrongGroup
+            }
+            if owner >= c.member_count {
+                return UnknownOwner
+            }
+            if c.phase != Pending {
+                if att == c.attempt {
+                    return AlreadyDecided
+                }
+                return StaleAttempt
+            }
+            if att != c.attempt {
+                return StaleAttempt
+            }
+            if digest != c.target_digest {
+                return DigestMismatch
+            }
+            let idx: u64 = int.widen(owner)
+            if c.votes_seen[idx] {
+                return DuplicateVote
+            }
+            let _ = list.set(mut c.votes_seen, idx, true)
+            c.ready_count += 1
+            if c.ready_count == c.member_count {
+                c.generation = c.target_generation
+                c.phase = AwaitingRelease(committed: true)
+                c.commits_published += 1
+                let committed_snap = types.EpochSnapshot(
+                    group_id: c.group_id,
+                    generation: c.generation,
+                    attempt: c.attempt,
+                    target_generation: c.target_generation,
+                    target_digest: c.target_digest,
+                    member_count: c.member_count,
+                    decision: Committed,
+                    abort_reason: None,
+                )
+                let ver = posted.publish(c.publisher, shared.new(committed_snap))
+                return QuorumCommitted(generation: c.generation, version: ver)
+            }
+            Recorded(ready_count: c.ready_count, required: c.member_count)
+        },
+        VoteRefuse(
+            group_id: gid,
+            owner: owner,
+            attempt: att,
+            target_digest: digest,
+            reason: reason,
+        ) => {
+            if gid != c.group_id {
+                return WrongGroup
+            }
+            if owner >= c.member_count {
+                return UnknownOwner
+            }
+            if c.phase != Pending {
+                if att == c.attempt {
+                    return AlreadyDecided
+                }
+                return StaleAttempt
+            }
+            if att != c.attempt {
+                return StaleAttempt
+            }
+            if digest != c.target_digest {
+                return DigestMismatch
+            }
+            let idx: u64 = int.widen(owner)
+            if c.votes_seen[idx] {
+                return DuplicateVote
+            }
+            let _ = list.set(mut c.votes_seen, idx, true)
+            c.phase = AwaitingRelease(committed: false)
+            c.aborts_published += 1
+            let aborted_snap = types.EpochSnapshot(
+                group_id: c.group_id,
+                generation: c.generation,
+                attempt: c.attempt,
+                target_generation: c.target_generation,
+                target_digest: c.target_digest,
+                member_count: c.member_count,
+                decision: Aborted,
+                abort_reason: Some(reason),
+            )
+            let ver = posted.publish(c.publisher, shared.new(aborted_snap))
+            RefusedAborted(reason: reason, version: ver)
+        },
+        ReleaseAck(group_id: _, owner: _, attempt: _, generation: _, outcome: _) => {
+            UnexpectedControlKind
+        },
+    }
+}
+
+// Explicit pre-decision abort initiated by the coordinator.
+// Never undoes an already published commit.
+pub fn abort_pending(
+    mut c: Coordinator,
+    reason: types.AbortReason,
+) -> Result[u64, types.CoordError] {
+    match c.phase {
+        Idle => return Error(NoPendingAttempt),
+        AwaitingRelease(committed: true) => return Error(AlreadyCommitted),
+        AwaitingRelease(committed: false) => return Error(NoPendingAttempt),
+        Pending => (),
+    }
+    c.phase = AwaitingRelease(committed: false)
+    c.aborts_published += 1
+    let aborted_snap = types.EpochSnapshot(
+        group_id: c.group_id,
+        generation: c.generation,
+        attempt: c.attempt,
+        target_generation: c.target_generation,
+        target_digest: c.target_digest,
+        member_count: c.member_count,
+        decision: Aborted,
+        abort_reason: Some(reason),
+    )
+    Ok(posted.publish(c.publisher, shared.new(aborted_snap)))
+}
+
+// Process a ReleaseAck from a participating owner after decision publication.
+// Once all members acknowledge, mints the opaque `ReleaseCertificate`, unlocks
+// the attempt slot, and returns `AllReleased(cert)`.
+pub fn apply_release_ack(mut c: Coordinator, msg: types.ControlMessage) -> ReleaseStatus {
+    match msg {
+        ReleaseAck(
+            group_id: gid,
+            owner: owner,
+            attempt: att,
+            generation: gen,
+            outcome: outcome,
+        ) => {
+            if gid != c.group_id {
+                return WrongGroup
+            }
+            if owner >= c.member_count {
+                return UnknownOwner
+            }
+            let committed = match c.phase {
+                AwaitingRelease(committed: cm) => cm,
+                _ => return NotAwaitingRelease,
+            }
+            if att != c.attempt {
+                return StaleAttempt
+            }
+            if committed {
+                match outcome {
+                    KeptOld => return InvalidPostCommitOutcome,
+                    ResumedNew => {
+                        if gen != c.generation {
+                            return GenerationMismatch
+                        }
+                    },
+                    StoppedPostCommit => {
+                        if gen != c.generation {
+                            return GenerationMismatch
+                        }
+                    },
+                }
+            } else {
+                match outcome {
+                    ResumedNew => return InvalidPostCommitOutcome,
+                    KeptOld => {
+                        if gen != c.generation {
+                            return GenerationMismatch
+                        }
+                    },
+                    StoppedPostCommit => (),
+                }
+            }
+            let idx: u64 = int.widen(owner)
+            if c.release_seen[idx] {
+                return DuplicateAck
+            }
+            let _ = list.set(mut c.release_seen, idx, true)
+            c.release_count += 1
+            if c.release_count == c.member_count {
+                let done_attempt = c.attempt
+                let dec_digest = types.compute_decision_digest(
+                    c.group_id,
+                    done_attempt,
+                    c.generation,
+                    c.target_digest,
+                    committed,
+                )
+                let cert = ReleaseCertificate(
+                    group_id: c.group_id,
+                    attempt: done_attempt,
+                    generation: c.generation,
+                    decision_digest: dec_digest,
+                )
+                c.last_release_cert = Some(cert)
+                c.phase = Idle
+                return AllReleased(cert: cert)
+            }
+            AckRecorded(ack_count: c.release_count, required: c.member_count)
+        },
+        _ => UnexpectedControlKind,
+    }
+}
+
+// Drain all currently buffered control messages from a cross-unit inbox.
+pub fn poll_control_inbox(mut c: Coordinator, inbox: Inbox[types.ControlMessage]) -> u64 {
+    let mut processed: u64 = 0
+    loop {
+        match conn.try_receive(inbox) {
+            Ok(msg) => {
+                match msg {
+                    ReleaseAck(group_id: _, owner: _, attempt: _, generation: _, outcome: _) => {
+                        let _ = apply_release_ack(mut c, msg)
+                    },
+                    _ => {
+                        let _ = apply_vote(mut c, msg)
+                    },
+                }
+                processed += 1
+            },
+            Error(_) => return processed,
+        }
+    }
+}

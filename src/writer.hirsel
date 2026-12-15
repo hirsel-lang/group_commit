@@ -1,0 +1,459 @@
+// Final-effect writer owned directly by a participating `Owner`.
+//
+// Core invariants:
+// - Strictly bounded, consumable output ownership: `pending`, `committed`, and
+//   `recoveries` are pre-allocated up to `max_output_slots` and share one hard
+//   slot budget (`active_pending + committed_buffered + recovery_buffered <=
+//   max_output_slots`). Consumers drain outputs via `take_committed` and
+//   `take_recovery`; when full, staging refuses with `OutputBoundExceeded`
+//   before mutating any state.
+// - Package-private staging (`pkg fn stage_effect`): external callers cannot
+//   bypass `Owner` intake closure or ticket verification to stage late effects.
+// - Dequeue (`mark_dequeued`) and partial transmission (`write_partial` with
+//   `written < total`) never settle an effect; partially transmitted writes
+//   cannot be silently aborted (`AlreadyPartiallyTransmitted`) and must either
+//   complete to `CommittedLocal` or enter explicit recovery (`EnteredRecovery`).
+// - Every local commit records the `posted` snapshot observed at irrevocable
+//   acceptance and updates an O(1) cut-invariant counter without unbounded
+//   history retention.
+
+pub type CommittedRecord[O] {
+    effect_id: u64,
+    generation: u64,
+    published_version_at_commit: u64,
+    published_generation_at_commit: u64,
+    published_decision_at_commit: types.DecisionKind,
+    payload: O
+}
+
+pub type RecoveryRecord[O] {
+    effect_id: u64,
+    generation: u64,
+    written: u64,
+    total: u64,
+    reason: String,
+    payload: O
+}
+
+type PendingSlot[O] {
+    effect_id: u64,
+    generation: u64,
+    total_bytes: u64,
+    stage: types.EffectStage,
+    payload: Option[O]
+}
+
+pub opaque resource type FinalWriter[O] {
+    owner_id: u32,
+    max_output_slots: u64,
+    min_allowed_generation: u64,
+    staging_closed: bool,
+    epoch_reader: Option[Reader[types.EpochSnapshot]],
+    pending: List[PendingSlot[O]],
+    committed: Deque[CommittedRecord[O]],
+    recoveries: Deque[RecoveryRecord[O]],
+    total_committed: u64,
+    total_recoveries: u64,
+    total_aborted: u64,
+    old_commits_after_publish: u64
+}
+
+pkg fn new_bound[O](
+    owner_id: u32,
+    max_output_slots: u64,
+    initial_generation: u64,
+    take epoch_reader: Option[Reader[types.EpochSnapshot]],
+) -> Result[FinalWriter[O], types.ConfigError] {
+    if max_output_slots == 0 {
+        return Error(ZeroOutputSlots)
+    }
+    let pending: List[PendingSlot[O]] = list.with_capacity(max_output_slots)
+    let committed: Deque[CommittedRecord[O]] = deque.with_capacity(max_output_slots)
+    let recoveries: Deque[RecoveryRecord[O]] = deque.with_capacity(max_output_slots)
+    match FinalWriter(
+        owner_id: owner_id,
+        max_output_slots: max_output_slots,
+        min_allowed_generation: initial_generation,
+        staging_closed: false,
+        epoch_reader: take epoch_reader,
+        pending: take pending,
+        committed: take committed,
+        recoveries: take recoveries,
+        total_committed: 0,
+        total_recoveries: 0,
+        total_aborted: 0,
+        old_commits_after_publish: 0,
+    ) {
+        Ok(take w) => Ok(take w),
+        Error((cap, _)) => Error(ResourceCapacity(cap.requested)),
+    }
+}
+
+pub fn stage_is_settled(stage: types.EffectStage) -> bool noalloc {
+    match stage {
+        CommittedLocal => true,
+        EnteredRecovery => true,
+        AbortedBeforeCommit => true,
+        _ => false,
+    }
+}
+
+pub fn owner_id[O](w: FinalWriter[O]) -> u32 noalloc {
+    w.owner_id
+}
+
+pub fn max_output_slots[O](w: FinalWriter[O]) -> u64 noalloc {
+    w.max_output_slots
+}
+
+pub fn pending_slots_allocated[O](w: FinalWriter[O]) -> u64 noalloc {
+    list.len(w.pending)
+}
+
+pub fn active_pending_count[O](w: FinalWriter[O]) -> u64 noalloc {
+    let mut n: u64 = 0
+    let len = list.len(w.pending)
+    for i in 0u64 .. len {
+        if !stage_is_settled(w.pending[i].stage) {
+            n += 1
+        }
+    }
+    n
+}
+
+pub fn committed_buffered[O](w: FinalWriter[O]) -> u64 noalloc {
+    deque.len(w.committed)
+}
+
+pub fn recovery_buffered[O](w: FinalWriter[O]) -> u64 noalloc {
+    deque.len(w.recoveries)
+}
+
+pub fn total_buffered_slots[O](w: FinalWriter[O]) -> u64 noalloc {
+    active_pending_count(w) + deque.len(w.committed) + deque.len(w.recoveries)
+}
+
+pub fn has_capacity[O](w: FinalWriter[O]) -> bool noalloc {
+    total_buffered_slots(w) < w.max_output_slots
+}
+
+pub fn unsettled_for_generation[O](w: FinalWriter[O], generation: u64) -> u64 noalloc {
+    let mut n: u64 = 0
+    let len = list.len(w.pending)
+    for i in 0u64 .. len {
+        if w.pending[i].generation == generation && !stage_is_settled(w.pending[i].stage) {
+            n += 1
+        }
+    }
+    n
+}
+
+pub fn is_generation_settled[O](w: FinalWriter[O], generation: u64) -> bool noalloc {
+    unsettled_for_generation(w, generation) == 0
+}
+
+pub fn is_staging_closed[O](w: FinalWriter[O]) -> bool noalloc {
+    w.staging_closed
+}
+
+pkg fn set_staging_closed[O](mut w: FinalWriter[O], closed: bool) noalloc {
+    w.staging_closed = closed
+}
+
+pkg fn advance_generation_floor[O](mut w: FinalWriter[O], new_generation: u64) noalloc {
+    if new_generation > w.min_allowed_generation {
+        w.min_allowed_generation = new_generation
+    }
+}
+
+fn find_pending_index[O](w: FinalWriter[O], effect_id: u64) -> Option[u64] noalloc {
+    let len = list.len(w.pending)
+    for i in 0u64 .. len {
+        if w.pending[i].effect_id == effect_id {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn find_reusable_settled_slot[O](w: FinalWriter[O]) -> Option[u64] noalloc {
+    let len = list.len(w.pending)
+    for i in 0u64 .. len {
+        if stage_is_settled(w.pending[i].stage) {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn observe_epoch[O](w: FinalWriter[O]) -> (u64, u64, types.DecisionKind) noalloc {
+    match w.epoch_reader {
+        Some(r) => {
+            let snap = posted.read(r)
+            (snap.version, snap.value.generation, snap.value.decision)
+        },
+        None => (0u64, w.min_allowed_generation, Idle),
+    }
+}
+
+// Package-private staging invoked exclusively by `Owner` after verifying a
+// live one-use admission ticket. Enforces staging-closed guard, owner binding,
+// generation floor, and bounded consumable slot capacity before mutation.
+pkg fn stage_effect[O](
+    mut w: FinalWriter[O],
+    caller_owner_id: u32,
+    effect_id: u64,
+    generation: u64,
+    total_bytes: u64,
+    take payload: O,
+) -> Result[(), types.WriterError] {
+    if caller_owner_id != w.owner_id {
+        return Error(WrongWriterOwner(expected: w.owner_id, got: caller_owner_id))
+    }
+    if w.staging_closed {
+        return Error(StagingClosed)
+    }
+    if generation < w.min_allowed_generation {
+        return Error(StaleGeneration(effect_gen: generation, min_gen: w.min_allowed_generation))
+    }
+    match find_pending_index(w, effect_id) {
+        Some(_) => return Error(DuplicateEffectId(effect_id)),
+        None => (),
+    }
+    if total_buffered_slots(w) >= w.max_output_slots {
+        return Error(OutputBoundExceeded)
+    }
+    let normalized_bytes = if total_bytes == 0 {
+        1u64
+    } else {
+        total_bytes
+    }
+    let entry = PendingSlot(
+        effect_id: effect_id,
+        generation: generation,
+        total_bytes: normalized_bytes,
+        stage: Queued,
+        payload: Some(take payload),
+    )
+    match find_reusable_settled_slot(w) {
+        Some(idx) => {
+            let _ = list.set(mut w.pending, idx, take entry)
+        },
+        None => {
+            list.push(mut w.pending, take entry)
+        },
+    }
+    Ok(())
+}
+
+// Dequeue an effect from the transport buffer into the final writer actor.
+// Invariant: dequeue never settles the effect.
+pub fn mark_dequeued[O](
+    mut w: FinalWriter[O],
+    effect_id: u64,
+) -> Result[(), types.WriterError] noalloc {
+    let idx = match find_pending_index(w, effect_id) {
+        Some(i) => i,
+        None => return Error(UnknownEffect(effect_id)),
+    }
+    match w.pending[idx].stage {
+        Queued => {
+            w.pending[idx].stage = Dequeued
+            Ok(())
+        },
+        CommittedLocal => Error(AlreadySettled(effect_id)),
+        EnteredRecovery => Error(AlreadySettled(effect_id)),
+        AbortedBeforeCommit => Error(AlreadySettled(effect_id)),
+        _ => Error(InvalidTransition),
+    }
+}
+
+// Advance transmission by `chunk_bytes`. When `written < total`, the effect
+// remains unsettled in `PartiallyTransmitted`. When `written == total`, the
+// effect commits irrevocably (`CommittedLocal`) into the pre-reserved bounded
+// committed ring.
+pub fn write_partial[O](
+    mut w: FinalWriter[O],
+    effect_id: u64,
+    chunk_bytes: u64,
+) -> Result[types.EffectStage, types.WriterError] {
+    if chunk_bytes == 0 {
+        return Error(ZeroWriteChunk)
+    }
+    let idx = match find_pending_index(w, effect_id) {
+        Some(i) => i,
+        None => return Error(UnknownEffect(effect_id)),
+    }
+    let total = w.pending[idx].total_bytes
+    let current_written = match w.pending[idx].stage {
+        Queued => 0u64,
+        Dequeued => 0u64,
+        PartiallyTransmitted(written: prev, total: _) => prev,
+        _ => return Error(AlreadySettled(effect_id)),
+    }
+    let remaining = total - current_written
+    if chunk_bytes > remaining {
+        return Error(ChunkExceedsRemaining(remaining: remaining, chunk: chunk_bytes))
+    }
+    let next_written = current_written + chunk_bytes
+    if next_written < total {
+        let next_stage: types.EffectStage = PartiallyTransmitted(
+            written: next_written,
+            total: total,
+        )
+        w.pending[idx].stage = next_stage
+        return Ok(next_stage)
+    }
+    if deque.len(w.committed) >= w.max_output_slots {
+        return Error(OutputBoundExceeded)
+    }
+    let gen = w.pending[idx].generation
+    let (pub_ver, pub_gen, pub_dec) = observe_epoch(w)
+    let taken = replace(mut w.pending[idx].payload, None)
+    let payload = match take taken {
+        Some(take p) => p,
+        None => return Error(AlreadySettled(effect_id)),
+    }
+    w.pending[idx].stage = CommittedLocal
+    w.total_committed += 1
+    if gen < pub_gen {
+        w.old_commits_after_publish += 1
+    }
+    deque.push_back(
+        mut w.committed,
+        CommittedRecord(
+            effect_id: effect_id,
+            generation: gen,
+            published_version_at_commit: pub_ver,
+            published_generation_at_commit: pub_gen,
+            published_decision_at_commit: pub_dec,
+            payload: take payload,
+        ),
+    )
+    Ok(CommittedLocal)
+}
+
+// Complete and locally irrevocably accept an effect in one step.
+pub fn commit_local[O](mut w: FinalWriter[O], effect_id: u64) -> Result[(), types.WriterError] {
+    let idx = match find_pending_index(w, effect_id) {
+        Some(i) => i,
+        None => return Error(UnknownEffect(effect_id)),
+    }
+    let total = w.pending[idx].total_bytes
+    let remaining = match w.pending[idx].stage {
+        Queued => total,
+        Dequeued => total,
+        PartiallyTransmitted(written: prev, total: _) => total - prev,
+        _ => return Error(AlreadySettled(effect_id)),
+    }
+    let _ = write_partial(mut w, effect_id, remaining)?
+    Ok(())
+}
+
+// Abort an untransmitted effect before any byte was written.
+// Refuses with `AlreadyPartiallyTransmitted` once partial output has begun.
+pub fn abort_before_commit[O](
+    mut w: FinalWriter[O],
+    effect_id: u64,
+) -> Result[(), types.WriterError] {
+    let idx = match find_pending_index(w, effect_id) {
+        Some(i) => i,
+        None => return Error(UnknownEffect(effect_id)),
+    }
+    match w.pending[idx].stage {
+        Queued => {
+            let _ = replace(mut w.pending[idx].payload, None)
+            w.pending[idx].stage = AbortedBeforeCommit
+            w.total_aborted += 1
+            Ok(())
+        },
+        Dequeued => {
+            let _ = replace(mut w.pending[idx].payload, None)
+            w.pending[idx].stage = AbortedBeforeCommit
+            w.total_aborted += 1
+            Ok(())
+        },
+        PartiallyTransmitted(
+            written: written,
+            total: total,
+        ) => Error(AlreadyPartiallyTransmitted(written: written, total: total)),
+        _ => Error(AlreadySettled(effect_id)),
+    }
+}
+
+// Move a partially transmitted (or stalled dequeued) effect into the bounded
+// recovery ring so the owner can settle without losing accounting.
+pub fn enter_recovery[O](
+    mut w: FinalWriter[O],
+    effect_id: u64,
+    take reason: String,
+) -> Result[(), types.WriterError] {
+    let idx = match find_pending_index(w, effect_id) {
+        Some(i) => i,
+        None => return Error(UnknownEffect(effect_id)),
+    }
+    let (written, total) = match w.pending[idx].stage {
+        PartiallyTransmitted(written: written, total: total) => (written, total),
+        Dequeued => (0u64, w.pending[idx].total_bytes),
+        Queued => (0u64, w.pending[idx].total_bytes),
+        _ => return Error(AlreadySettled(effect_id)),
+    }
+    if deque.len(w.recoveries) >= w.max_output_slots {
+        return Error(OutputBoundExceeded)
+    }
+    let gen = w.pending[idx].generation
+    let taken = replace(mut w.pending[idx].payload, None)
+    let payload = match take taken {
+        Some(take p) => p,
+        None => return Error(AlreadySettled(effect_id)),
+    }
+    w.pending[idx].stage = EnteredRecovery
+    w.total_recoveries += 1
+    deque.push_back(
+        mut w.recoveries,
+        RecoveryRecord(
+            effect_id: effect_id,
+            generation: gen,
+            written: written,
+            total: total,
+            reason: take reason,
+            payload: take payload,
+        ),
+    )
+    Ok(())
+}
+
+// Consume one committed record from the bounded output ring, freeing its slot.
+pub fn take_committed[O](mut w: FinalWriter[O]) -> Option[CommittedRecord[O]] noalloc {
+    deque.pop_front(mut w.committed)
+}
+
+// Consume one recovery record from the bounded recovery ring, freeing its slot.
+pub fn take_recovery[O](mut w: FinalWriter[O]) -> Option[RecoveryRecord[O]] noalloc {
+    deque.pop_front(mut w.recoveries)
+}
+
+pub fn effect_stage[O](w: FinalWriter[O], effect_id: u64) -> Option[types.EffectStage] noalloc {
+    match find_pending_index(w, effect_id) {
+        Some(idx) => Some(w.pending[idx].stage),
+        None => None,
+    }
+}
+
+pub fn total_committed[O](w: FinalWriter[O]) -> u64 noalloc {
+    w.total_committed
+}
+
+pub fn total_recoveries[O](w: FinalWriter[O]) -> u64 noalloc {
+    w.total_recoveries
+}
+
+pub fn total_aborted[O](w: FinalWriter[O]) -> u64 noalloc {
+    w.total_aborted
+}
+
+// O(1) cut-invariant check: true iff zero committed records belonged to a
+// strictly older generation than the published epoch observed at commit time.
+pub fn no_old_generation_commit_after_publish[O](w: FinalWriter[O]) -> bool noalloc {
+    w.old_commits_after_publish == 0
+}

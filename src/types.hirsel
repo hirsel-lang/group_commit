@@ -1,0 +1,311 @@
+// Shared cross-unit metadata, bounds, control messages, digests and error types
+// for coordinated owner-local group replacement.
+//
+// Invariant: EpochSnapshot and ControlMessage carry identity, epoch and
+// compatibility metadata only. Code and CodeSlot handles are send-only and
+// never appear in any cross-unit snapshot.
+
+pub type ResourceBounds: key + shareable + cross {
+    max_intake_queue: u64,
+    max_in_flight: u64,
+    max_output_slots: u64,
+    max_control_messages: u64,
+    migration_byte_limit: u64,
+    migration_step_limit: u64,
+    step_byte_limit: u64,
+    step_step_limit: u64
+}
+
+pub type ConfigError: key + shareable + cross =
+    EmptyGroup
+    | ZeroInFlight
+    | ZeroOutputSlots
+    | ZeroControlCapacity
+    | ZeroMigrationBudget
+    | ZeroStepBudget
+    | ResourceCapacity(u64)
+
+pub fn validate_bounds(
+    member_count: u32,
+    bounds: ResourceBounds,
+) -> Result[(), ConfigError] noalloc {
+    if member_count == 0 {
+        return Error(EmptyGroup)
+    }
+    if bounds.max_in_flight == 0 {
+        return Error(ZeroInFlight)
+    }
+    if bounds.max_output_slots == 0 {
+        return Error(ZeroOutputSlots)
+    }
+    if bounds.max_control_messages == 0 {
+        return Error(ZeroControlCapacity)
+    }
+    if bounds.migration_byte_limit == 0 || bounds.migration_step_limit == 0 {
+        return Error(ZeroMigrationBudget)
+    }
+    if bounds.step_byte_limit == 0 || bounds.step_step_limit == 0 {
+        return Error(ZeroStepBudget)
+    }
+    Ok(())
+}
+
+pub type DecisionKind: key + shareable + cross = Idle | Pending | Committed | Aborted
+
+pub type AbortReason: key + shareable + cross =
+    PrepareFailed
+    | ValidationFailed
+    | MigrationFailed
+    | ActivateWrongPool
+    | ActivateStale(u64)
+    | ActivateCapacity
+    | CapacityRefused
+    | OwnerStopped
+    | CoordinatorCancelled
+
+pub type ResumeOutcome: key + shareable + cross = ResumedNew | KeptOld | StoppedPostCommit
+
+// Cross-unit epoch snapshot published via `posted` over `Shared[EpochSnapshot]`.
+// Contains metadata only (group identity, generation, monotonic attempt ID,
+// target digest, membership count and single decision) — never any `Code` or
+// `CodeSlot` handle.
+pub type EpochSnapshot: key + shareable + cross {
+    group_id: Inline[u8, 32],
+    generation: u64,
+    attempt: u64,
+    target_generation: u64,
+    target_digest: Inline[u8, 32],
+    member_count: u32,
+    decision: DecisionKind,
+    abort_reason: Option[AbortReason]
+}
+
+// Attempt assignment broadcast by the coordinator to participating owners.
+pub type PrepareOrder: key + shareable + cross {
+    group_id: Inline[u8, 32],
+    attempt: u64,
+    target_generation: u64,
+    target_digest: Inline[u8, 32]
+}
+
+// Control messages sent by participating owners to the single coordinator over
+// a bounded cross-unit `conn` (or direct coordinator API).
+pub type ControlMessage: key + shareable + cross =
+    VoteReady(
+        group_id: Inline[u8, 32],
+        owner: u32,
+        attempt: u64,
+        target_digest: Inline[u8, 32],
+        frozen_version: u64,
+    )
+    | VoteRefuse(
+        group_id: Inline[u8, 32],
+        owner: u32,
+        attempt: u64,
+        target_digest: Inline[u8, 32],
+        reason: AbortReason,
+    )
+    | ReleaseAck(
+        group_id: Inline[u8, 32],
+        owner: u32,
+        attempt: u64,
+        generation: u64,
+        outcome: ResumeOutcome,
+    )
+
+pub type CoordError: key + shareable + cross =
+    InvalidConfig(ConfigError)
+    | AttemptAlreadyActive
+    | AwaitingReleaseAcks
+    | NoPendingAttempt
+    | AlreadyCommitted
+    | CapacityExhausted(u64)
+
+pub type VoteStatus: key + shareable + cross =
+    Recorded(ready_count: u32, required: u32)
+    | QuorumCommitted(generation: u64, version: u64)
+    | RefusedAborted(reason: AbortReason, version: u64)
+    | WrongGroup
+    | UnknownOwner
+    | StaleAttempt
+    | DigestMismatch
+    | DuplicateVote
+    | AlreadyDecided
+    | UnexpectedControlKind
+
+pub type EffectStage: key + shareable + cross =
+    Queued
+    | Dequeued
+    | PartiallyTransmitted(written: u64, total: u64)
+    | CommittedLocal
+    | EnteredRecovery
+    | AbortedBeforeCommit
+
+pub type WriterError: key + shareable + cross =
+    OutputBoundExceeded
+    | StagingClosed
+    | WrongWriterOwner(expected: u32, got: u32)
+    | StaleGeneration(effect_gen: u64, min_gen: u64)
+    | DuplicateEffectId(u64)
+    | UnknownEffect(u64)
+    | ZeroWriteChunk
+    | ChunkExceedsRemaining(remaining: u64, chunk: u64)
+    | AlreadySettled(u64)
+    | AlreadyPartiallyTransmitted(written: u64, total: u64)
+    | InvalidTransition
+
+pub type IntakeError: key + shareable + cross =
+    OwnerIsStopped
+    | IntakeClosedRetryable
+    | QueuedForNextGeneration
+    | WaitQueueFull
+    | InFlightBoundExceeded
+
+pub type StageError: key + shareable + cross =
+    NotServing
+    | WrongGroup
+    | TargetGenerationMismatch(expected: u64, got: u64)
+    | CandidateDigestMismatch
+    | PrepareActivateWrongPool
+    | PrepareActivateStale(u64)
+    | PrepareActivateCapacity
+    | ValidationRejected
+    | ValidationTimedOut
+    | ValidationFaulted
+    | ValidationCapacity
+
+pub type MigrationFailure: key + shareable + cross =
+    Rejected(String)
+    | TimedOut
+    | Faulted
+    | Capacity
+
+pub type OwnerError: key + shareable + cross =
+    WrongStage
+    | TicketWrongGroup
+    | TicketWrongOwner(expected: u32, got: u32)
+    | GenerationMismatch(expected: u64, got: u64)
+    | TicketNotLive(u64)
+    | MissingState
+    | WriterRefused(WriterError)
+    | CallsStillRunning(u64)
+    | EffectsUnsettled(u64)
+    | MigrationFailed(MigrationFailure, ControlMessage)
+    | ReleaseWrongGroup
+    | ReleaseWrongAttempt(expected: u64, got: u64)
+    | ReleaseDigestMismatch
+
+pub type DecisionObservation: key + shareable + cross =
+    StillUndecided
+    | AppliedCommit(generation: u64, ack: ControlMessage)
+    | AppliedAbort(generation: u64, ack: ControlMessage)
+
+pub type RecoveryError: key + shareable + cross =
+    NotStopped
+    | DecisionAmbiguous
+    | OldGenerationForbidden(requested: u64, required: u64)
+    | FutureGenerationForbidden(requested: u64, committed: u64)
+    | RecoveryDigestMismatch
+    | ValidationFailed(StageError)
+
+pub fn zero_digest() -> Inline[u8, 32] noalloc {
+    [0u8; 32]
+}
+
+// Map a pre-decision `code.ActivateError` into a typed `StageError`.
+pub fn stage_error_from_activate(err: code.ActivateError) -> StageError noalloc {
+    match err {
+        WrongPool => PrepareActivateWrongPool,
+        Stale(cur) => PrepareActivateStale(cur),
+        Capacity => PrepareActivateCapacity,
+    }
+}
+
+// Map any pre-decision `StageError` into an `AbortReason` for `VoteRefuse`.
+pub fn abort_reason_from_stage(err: StageError) -> AbortReason noalloc {
+    match err {
+        PrepareActivateWrongPool => ActivateWrongPool,
+        PrepareActivateStale(cur) => ActivateStale(cur),
+        PrepareActivateCapacity => ActivateCapacity,
+        ValidationCapacity => CapacityRefused,
+        ValidationRejected => ValidationFailed,
+        ValidationTimedOut => ValidationFailed,
+        ValidationFaulted => ValidationFailed,
+        _ => PrepareFailed,
+    }
+}
+
+fn push_digest_bytes(mut buf: Bytes, d: Inline[u8, 32]) {
+    for i in 0u64 .. 32 {
+        list.push(mut buf, d[i])
+    }
+}
+
+// Compute a deterministic 32-byte group identifier.
+pub fn compute_group_id(
+    group_label: Bytes,
+    member_count: u32,
+    initial_generation: u64,
+    initial_digest: Inline[u8, 32],
+) -> Inline[u8, 32] {
+    let total = 56 + list.len(group_label)
+    let mut buf: Bytes = list.with_capacity(total)
+    list.append(mut buf, b"group-id-v1:")
+    list.put_word_le(mut buf, list.len(group_label))
+    list.append(mut buf, group_label)
+    let mc: u64 = int.widen(member_count)
+    list.put_word_le(mut buf, mc)
+    list.put_word_le(mut buf, initial_generation)
+    push_digest_bytes(mut buf, initial_digest)
+    sha3.hash256(buf)
+}
+
+// Compute a deterministic 32-byte target digest over compatibility tag, code
+// identity bytes, and revision bytes (if present) using core SHA3-256.
+pub fn compute_target_digest(
+    compat_tag: Bytes,
+    identity: Bytes,
+    has_revision: bool,
+    revision: Bytes,
+) -> Inline[u8, 32] {
+    let rev_len = if has_revision {
+        list.len(revision)
+    } else {
+        0u64
+    }
+    let total = 24 + list.len(compat_tag) + list.len(identity) + rev_len
+    let mut buf: Bytes = list.with_capacity(total)
+    list.put_word_le(mut buf, list.len(compat_tag))
+    list.append(mut buf, compat_tag)
+    list.put_word_le(mut buf, list.len(identity))
+    list.append(mut buf, identity)
+    list.put_word_le(mut buf, rev_len)
+    if has_revision {
+        list.append(mut buf, revision)
+    }
+    sha3.hash256(buf)
+}
+
+// Compute a deterministic 32-byte decision digest binding a release certificate
+// to an exact (group_id, attempt, generation, target_digest, decision).
+pub fn compute_decision_digest(
+    group_id: Inline[u8, 32],
+    attempt: u64,
+    generation: u64,
+    target_digest: Inline[u8, 32],
+    committed: bool,
+) -> Inline[u8, 32] {
+    let mut buf: Bytes = list.with_capacity(96)
+    list.append(mut buf, b"decision-v1:")
+    push_digest_bytes(mut buf, group_id)
+    list.put_word_le(mut buf, attempt)
+    list.put_word_le(mut buf, generation)
+    push_digest_bytes(mut buf, target_digest)
+    let tag: u8 = if committed {
+        1u8
+    } else {
+        2u8
+    }
+    list.push(mut buf, tag)
+    sha3.hash256(buf)
+}

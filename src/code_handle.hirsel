@@ -1,0 +1,223 @@
+// Concrete Hirsel `Code[F]` owner-local handle adapters and independent
+// single-owner replacement.
+//
+// `Code[F]` and `CodeSlot[F]` are send-only (never cross-unit). Each owner
+// holds its own `LocalCode[F]` (or a closed-signature pre-activated private
+// `CodeSlot[F]` via `owner.stage_prepared_result`), derives its 32-byte target
+// digest from `code.identity` + `code.revision` + compat tag, and publishes
+// metadata only via `posted`.
+//
+// `IndependentOwner[S, I, O]` preserves rolling/independent replacement where
+// mixed generations are safe: zero group barrier, zero coordinator calls, zero
+// pause on unrelated owners.
+
+pub type LocalCode[F] {
+    handle: Code[F],
+    digest: Inline[u8, 32]
+}
+
+// Wrap a locally bound or loaded `Code[F]` with its deterministic SHA3-256
+// compatibility digest derived from `code.identity` and `code.revision`.
+pub fn wrap_code[F](take handle: Code[F], compat_tag: Bytes) -> LocalCode[F] {
+    let digest = {
+        let id = code.identity(handle)
+        let rev = code.revision(handle)
+        match rev {
+            Some(r) => types.compute_target_digest(compat_tag, id, true, r),
+            None => types.compute_target_digest(compat_tag, id, false, b""),
+        }
+    }
+    LocalCode(handle: take handle, digest: digest)
+}
+
+pub fn digest[F](lc: LocalCode[F]) -> Inline[u8, 32] noalloc {
+    lc.digest
+}
+
+pub fn handle[F](lc: LocalCode[F]) -> View[Code[F]] in lc noalloc {
+    view lc.handle
+}
+
+// Execute one isolated, byte- and step-bounded call through an owner's active
+// `LocalCode[fn(S, I) -> (S, O)]` handle.
+pub type StepExecError: key + shareable + cross = NoActiveHandle | Memory(u64) | Compute | Failed
+
+fn causes_has_capacity(causes: Causes) -> bool noalloc {
+    for cause in causes {
+        match cause.kind {
+            Capacity(_) => return true,
+            _ => (),
+        }
+    }
+    false
+}
+
+pub fn run_local_step[S, I, O](
+    o: owner.Owner[LocalCode[fn(S, I) -> (S, O)], S, O],
+    input: I,
+    byte_limit: u64,
+    step_limit: u64,
+) -> Result[(S, O), StepExecError] {
+    let lc = match owner.active_handle(o) {
+        Some(h) => h,
+        None => return Error(NoActiveHandle),
+    }
+    let st = match owner.active_state(o) {
+        Some(s) => s,
+        None => return Error(NoActiveHandle),
+    }
+    let run = bound bytes byte_limit {
+        isolate(
+            fn() -> Result[(S, O), OutOfTime] {
+                bound steps step_limit {
+                    lc.handle(st, input)
+                }
+            },
+        )
+    }
+    match take run {
+        Error(c) => Error(Memory(c.requested)),
+        Ok(Error(c)) => Error(Memory(c.requested)),
+        Ok(Ok(Error(_))) => Error(Failed),
+        Ok(Ok(Ok(Error(_)))) => Error(Compute),
+        Ok(Ok(Ok(Ok(take out)))) => Ok(take out),
+    }
+}
+
+// Independent single-owner replacement (for owners where mixed generations are
+// safe — no group barrier, no coordinator, never blocks on or blocks any group).
+pub opaque type IndependentOwner[S, I, O] {
+    generation: u64,
+    code: LocalCode[fn(S, I) -> (S, O)],
+    state: S,
+    byte_limit: u64,
+    step_limit: u64,
+    steps_served: u64
+}
+
+pub fn new_independent[S, I, O](
+    take initial_code: LocalCode[fn(S, I) -> (S, O)],
+    take initial_state: S,
+    byte_limit: u64,
+    step_limit: u64,
+) -> IndependentOwner[S, I, O] {
+    IndependentOwner(
+        generation: 1,
+        code: take initial_code,
+        state: take initial_state,
+        byte_limit: byte_limit,
+        step_limit: step_limit,
+        steps_served: 0,
+    )
+}
+
+pub fn independent_generation[S, I, O](o: IndependentOwner[S, I, O]) -> u64 noalloc {
+    o.generation
+}
+
+pub fn independent_steps_served[S, I, O](o: IndependentOwner[S, I, O]) -> u64 noalloc {
+    o.steps_served
+}
+
+pub fn independent_state[S, I, O](o: IndependentOwner[S, I, O]) -> View[S] in o noalloc {
+    view o.state
+}
+
+pub fn independent_step[S, I, O](
+    mut o: IndependentOwner[S, I, O],
+    input: I,
+) -> Result[O, StepExecError] {
+    let bl = o.byte_limit
+    let sl = o.step_limit
+    let run = {
+        let f = view o.code.handle
+        let st = view o.state
+        bound bytes bl {
+            isolate(
+                fn() -> Result[(S, O), OutOfTime] {
+                    bound steps sl {
+                        f(st, input)
+                    }
+                },
+            )
+        }
+    }
+    match take run {
+        Error(c) => Error(Memory(c.requested)),
+        Ok(Error(c)) => Error(Memory(c.requested)),
+        Ok(Ok(Error(_))) => Error(Failed),
+        Ok(Ok(Ok(Error(_)))) => Error(Compute),
+        Ok(Ok(Ok(Ok((take next, take out))))) => {
+            o.state = take next
+            o.steps_served += 1
+            Ok(take out)
+        },
+    }
+}
+
+// Replace an independent owner's handle & migrate its state directly between
+// calls, without any group coordination or pause on any peer.
+pub fn independent_replace[S, I, O](
+    mut o: IndependentOwner[S, I, O],
+    take candidate: LocalCode[fn(S, I) -> (S, O)],
+    validate: scoped[view] fn(LocalCode[fn(S, I) -> (S, O)]) -> bool,
+    migrate: scoped[view] fn(S, u64) -> Result[S, String],
+) -> Result[u64, types.MigrationFailure] {
+    let bl = o.byte_limit
+    let sl = o.step_limit
+    let val_run = {
+        let cand_view = view candidate
+        bound bytes bl {
+            isolate(
+                fn() -> Result[bool, OutOfTime] {
+                    bound steps sl {
+                        validate(cand_view)
+                    }
+                },
+            )
+        }
+    }
+    match take val_run {
+        Error(_) => return Error(Capacity),
+        Ok(Error(_)) => return Error(Capacity),
+        Ok(Ok(Error(take causes))) => {
+            if causes_has_capacity(causes) {
+                return Error(Capacity)
+            }
+            return Error(Faulted)
+        },
+        Ok(Ok(Ok(Error(_)))) => return Error(TimedOut),
+        Ok(Ok(Ok(Ok(false)))) => return Error(Rejected("validation rejected")),
+        Ok(Ok(Ok(Ok(true)))) => (),
+    }
+    let gen = o.generation
+    let mig_run = {
+        let st = view o.state
+        bound bytes bl {
+            isolate(
+                fn() -> Result[Result[S, String], OutOfTime] {
+                    bound steps sl {
+                        migrate(st, gen)
+                    }
+                },
+            )
+        }
+    }
+    let next_state = match take mig_run {
+        Error(_) => return Error(Capacity),
+        Ok(Error(_)) => return Error(Capacity),
+        Ok(Ok(Error(take causes))) => {
+            if causes_has_capacity(causes) {
+                return Error(Capacity)
+            }
+            return Error(Faulted)
+        },
+        Ok(Ok(Ok(Error(_)))) => return Error(TimedOut),
+        Ok(Ok(Ok(Ok(Error(take msg))))) => return Error(Rejected(take msg)),
+        Ok(Ok(Ok(Ok(Ok(take s))))) => s,
+    }
+    o.code = take candidate
+    o.state = take next_state
+    o.generation += 1
+    Ok(o.generation)
+}

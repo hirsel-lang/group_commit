@@ -1,0 +1,934 @@
+// Owner-local replacement state machine with bound FinalWriter ownership,
+// exact live one-use admission tickets, and certificate-gated retirement.
+//
+// Enforces:
+// - Stage & validate owner-local handles (`Code[F]` / `CodeSlot[F]` / generic H)
+//   inside bounded `bound bytes` + `isolate` + `bound steps` without disturbing
+//   the live serving handle.
+// - Map pre-decision `code.ActivateError` (`WrongPool`, `Stale`, `Capacity`)
+//   into pre-decision refusals; never issue fallible activation after commit.
+// - Exact live one-use tickets (`AdmittedWork`) bound to (group_id, owner_id,
+//   ticket_id, generation) and tracked in an explicit live-ticket table so
+//   duplicate completion/abort or cross-owner tickets are refused.
+// - Owned `FinalWriter[O]` bound directly inside `Owner[H, S, O]`: writer
+//   substitution during settlement is unrepresentable, staging closes when
+//   entering `Ready`, and generation floor advances automatically on commit.
+// - Close old intake cleanly; late arrivals get explicit retryable refusal or
+//   enter a separately bounded wait queue (never admitted on the old generation).
+// - Remain strictly closed on ambiguity (missing report / pending decision).
+// - After commit, a lost owner may recover only on the committed generation
+//   (with matching digest) or remain `Stopped`; never reopen an old generation.
+// - Retain retired handle & state until presented with a valid
+//   `coordinator.ReleaseCertificate` minted for that exact (group, attempt,
+//   decision_digest).
+
+pub type OwnerStage: key + shareable + cross = Serving | Prepared | IntakeClosed | Ready | Stopped
+
+// Opaque live one-use admission ticket bound to (group_id, owner_id,
+// effect_id, generation). Cannot be constructed outside `owner`.
+pub opaque type AdmittedWork: key + shareable + cross {
+    group_id: Inline[u8, 32],
+    owner_id: u32,
+    effect_id: u64,
+    generation: u64
+}
+
+pub fn ticket_group_id(t: AdmittedWork) -> Inline[u8, 32] noalloc {
+    t.group_id
+}
+
+pub fn ticket_owner_id(t: AdmittedWork) -> u32 noalloc {
+    t.owner_id
+}
+
+pub fn ticket_effect_id(t: AdmittedWork) -> u64 noalloc {
+    t.effect_id
+}
+
+pub fn ticket_generation(t: AdmittedWork) -> u64 noalloc {
+    t.generation
+}
+
+type LiveTicket: key + shareable + cross {
+    effect_id: u64,
+    generation: u64
+}
+
+pub opaque resource type Owner[H, S, O] {
+    group_id: Inline[u8, 32],
+    owner_id: u32,
+    generation: u64,
+    state_version: u64,
+    stage: OwnerStage,
+    bounds: types.ResourceBounds,
+    active_handle: Option[H],
+    active_digest: Inline[u8, 32],
+    active_state: Option[S],
+    staged_attempt: Option[u64],
+    staged_target_gen: u64,
+    staged_digest: Inline[u8, 32],
+    staged_handle: Option[H],
+    migrated_state: Option[S],
+    retired_handle: Option[H],
+    retired_state: Option[S],
+    retired_attempt: Option[u64],
+    retired_decision_digest: Inline[u8, 32],
+    wait_queue: Deque[u64],
+    live_tickets: List[LiveTicket],
+    next_effect_id: u64,
+    epoch_reader: Reader[types.EpochSnapshot],
+    final_writer: writer.FinalWriter[O],
+    stopped_committed_gen: Option[u64]
+}
+
+pub fn new[H, S, O](
+    owner_id: u32,
+    initial_generation: u64,
+    take initial_handle: H,
+    initial_digest: Inline[u8, 32],
+    take initial_state: S,
+    bounds: types.ResourceBounds,
+    take epoch_reader: Reader[types.EpochSnapshot],
+) -> Result[Owner[H, S, O], types.ConfigError] {
+    match types.validate_bounds(owner_id + 1, bounds) {
+        Error(e) => return Error(e),
+        Ok(()) => (),
+    }
+    let gid = {
+        let snap = posted.read(epoch_reader)
+        snap.value.group_id
+    }
+    let writer_reader = posted.reader(epoch_reader)
+    let bound_writer: writer.FinalWriter[
+        O,
+    ] = writer.new_bound(
+        owner_id,
+        bounds.max_output_slots,
+        initial_generation,
+        Some(take writer_reader),
+    )?
+    let wait_q: Deque[u64] = deque.with_capacity(bounds.max_intake_queue)
+    let live_t: List[LiveTicket] = list.with_capacity(bounds.max_in_flight)
+    match Owner(
+        group_id: gid,
+        owner_id: owner_id,
+        generation: initial_generation,
+        state_version: 0,
+        stage: Serving,
+        bounds: bounds,
+        active_handle: Some(take initial_handle),
+        active_digest: initial_digest,
+        active_state: Some(take initial_state),
+        staged_attempt: None,
+        staged_target_gen: initial_generation,
+        staged_digest: initial_digest,
+        staged_handle: None,
+        migrated_state: None,
+        retired_handle: None,
+        retired_state: None,
+        retired_attempt: None,
+        retired_decision_digest: types.zero_digest(),
+        wait_queue: take wait_q,
+        live_tickets: take live_t,
+        next_effect_id: 1,
+        epoch_reader: take epoch_reader,
+        final_writer: take bound_writer,
+        stopped_committed_gen: None,
+    ) {
+        Ok(take o) => Ok(take o),
+        Error((cap, _)) => Error(ResourceCapacity(cap.requested)),
+    }
+}
+
+pub fn group_id[H, S, O](o: Owner[H, S, O]) -> Inline[u8, 32] noalloc {
+    o.group_id
+}
+
+pub fn owner_id[H, S, O](o: Owner[H, S, O]) -> u32 noalloc {
+    o.owner_id
+}
+
+pub fn generation[H, S, O](o: Owner[H, S, O]) -> u64 noalloc {
+    o.generation
+}
+
+pub fn state_version[H, S, O](o: Owner[H, S, O]) -> u64 noalloc {
+    o.state_version
+}
+
+pub fn stage[H, S, O](o: Owner[H, S, O]) -> OwnerStage noalloc {
+    o.stage
+}
+
+pub fn active_calls[H, S, O](o: Owner[H, S, O]) -> u64 noalloc {
+    list.len(o.live_tickets)
+}
+
+pub fn is_ticket_live[H, S, O](o: Owner[H, S, O], ticket: AdmittedWork) -> bool noalloc {
+    if ticket.group_id != o.group_id || ticket.owner_id != o.owner_id {
+        return false
+    }
+    match find_live_ticket_index(o, ticket.effect_id, ticket.generation) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+pub fn wait_queue_len[H, S, O](o: Owner[H, S, O]) -> u64 noalloc {
+    deque.len(o.wait_queue)
+}
+
+pub fn has_retired[H, S, O](o: Owner[H, S, O]) -> bool noalloc {
+    match o.retired_handle {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+pub fn active_handle[H, S, O](o: Owner[H, S, O]) -> Option[View[H]] in o noalloc {
+    match o.active_handle {
+        Some(h) => Some(h),
+        None => None,
+    }
+}
+
+pub fn active_state[H, S, O](o: Owner[H, S, O]) -> Option[View[S]] in o noalloc {
+    match o.active_state {
+        Some(s) => Some(s),
+        None => None,
+    }
+}
+
+pub fn active_digest[H, S, O](o: Owner[H, S, O]) -> Inline[u8, 32] noalloc {
+    o.active_digest
+}
+
+// Bound FinalWriter progress and consumer accessors.
+pub fn writer_mark_dequeued[H, S, O](
+    mut o: Owner[H, S, O],
+    effect_id: u64,
+) -> Result[(), types.WriterError] noalloc {
+    writer.mark_dequeued(mut o.final_writer, effect_id)
+}
+
+pub fn writer_write_partial[H, S, O](
+    mut o: Owner[H, S, O],
+    effect_id: u64,
+    chunk_bytes: u64,
+) -> Result[types.EffectStage, types.WriterError] {
+    writer.write_partial(mut o.final_writer, effect_id, chunk_bytes)
+}
+
+pub fn writer_commit_local[H, S, O](
+    mut o: Owner[H, S, O],
+    effect_id: u64,
+) -> Result[(), types.WriterError] {
+    writer.commit_local(mut o.final_writer, effect_id)
+}
+
+pub fn writer_abort_before_commit[H, S, O](
+    mut o: Owner[H, S, O],
+    effect_id: u64,
+) -> Result[(), types.WriterError] {
+    writer.abort_before_commit(mut o.final_writer, effect_id)
+}
+
+pub fn writer_enter_recovery[H, S, O](
+    mut o: Owner[H, S, O],
+    effect_id: u64,
+    take reason: String,
+) -> Result[(), types.WriterError] {
+    writer.enter_recovery(mut o.final_writer, effect_id, take reason)
+}
+
+pub fn writer_take_committed[H, S, O](
+    mut o: Owner[H, S, O],
+) -> Option[writer.CommittedRecord[O]] noalloc {
+    writer.take_committed(mut o.final_writer)
+}
+
+pub fn writer_take_recovery[H, S, O](
+    mut o: Owner[H, S, O],
+) -> Option[writer.RecoveryRecord[O]] noalloc {
+    writer.take_recovery(mut o.final_writer)
+}
+
+pub fn writer_effect_stage[H, S, O](
+    o: Owner[H, S, O],
+    effect_id: u64,
+) -> Option[types.EffectStage] noalloc {
+    writer.effect_stage(o.final_writer, effect_id)
+}
+
+pub fn writer_unsettled_for_generation[H, S, O](o: Owner[H, S, O], generation: u64) -> u64 noalloc {
+    writer.unsettled_for_generation(o.final_writer, generation)
+}
+
+pub fn writer_is_generation_settled[H, S, O](o: Owner[H, S, O], generation: u64) -> bool noalloc {
+    writer.is_generation_settled(o.final_writer, generation)
+}
+
+pub fn writer_committed_buffered[H, S, O](o: Owner[H, S, O]) -> u64 noalloc {
+    writer.committed_buffered(o.final_writer)
+}
+
+pub fn writer_recovery_buffered[H, S, O](o: Owner[H, S, O]) -> u64 noalloc {
+    writer.recovery_buffered(o.final_writer)
+}
+
+pub fn writer_total_committed[H, S, O](o: Owner[H, S, O]) -> u64 noalloc {
+    writer.total_committed(o.final_writer)
+}
+
+pub fn writer_total_recoveries[H, S, O](o: Owner[H, S, O]) -> u64 noalloc {
+    writer.total_recoveries(o.final_writer)
+}
+
+pub fn writer_pending_slots_allocated[H, S, O](o: Owner[H, S, O]) -> u64 noalloc {
+    writer.pending_slots_allocated(o.final_writer)
+}
+
+pub fn writer_is_staging_closed[H, S, O](o: Owner[H, S, O]) -> bool noalloc {
+    writer.is_staging_closed(o.final_writer)
+}
+
+pub fn writer_no_old_commit_after_publish[H, S, O](o: Owner[H, S, O]) -> bool noalloc {
+    writer.no_old_generation_commit_after_publish(o.final_writer)
+}
+
+pub fn make_refuse_vote[H, S, O](
+    o: Owner[H, S, O],
+    order: types.PrepareOrder,
+    reason: types.AbortReason,
+) -> types.ControlMessage noalloc {
+    VoteRefuse(
+        group_id: o.group_id,
+        owner: o.owner_id,
+        attempt: order.attempt,
+        target_digest: order.target_digest,
+        reason: reason,
+    )
+}
+
+fn causes_has_capacity(causes: Causes) -> bool noalloc {
+    for cause in causes {
+        match cause.kind {
+            Capacity(_) => return true,
+            _ => (),
+        }
+    }
+    false
+}
+
+fn find_live_ticket_index[H, S, O](
+    o: Owner[H, S, O],
+    effect_id: u64,
+    generation: u64,
+) -> Option[u64] noalloc {
+    let len = list.len(o.live_tickets)
+    for i in 0u64 .. len {
+        let lt = o.live_tickets[i]
+        if lt.effect_id == effect_id && lt.generation == generation {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn validate_live_ticket[H, S, O](
+    o: Owner[H, S, O],
+    ticket: AdmittedWork,
+) -> Result[u64, types.OwnerError] noalloc {
+    if ticket.group_id != o.group_id {
+        return Error(TicketWrongGroup)
+    }
+    if ticket.owner_id != o.owner_id {
+        return Error(TicketWrongOwner(expected: o.owner_id, got: ticket.owner_id))
+    }
+    if ticket.generation != o.generation {
+        return Error(GenerationMismatch(expected: o.generation, got: ticket.generation))
+    }
+    match find_live_ticket_index(o, ticket.effect_id, ticket.generation) {
+        Some(idx) => Ok(idx),
+        None => Error(TicketNotLive(ticket.effect_id)),
+    }
+}
+
+fn consume_live_ticket_at[H, S, O](mut o: Owner[H, S, O], idx: u64) noalloc {
+    let last = list.len(o.live_tickets) - 1
+    if idx != last {
+        list.swap(mut o.live_tickets, idx, last)
+    }
+    let _ = list.pop(mut o.live_tickets)
+}
+
+// Phase 1 (Prepare): stage and validate a private owner-local candidate handle
+// while the old handle remains live and serving. Any refusal drops the
+// candidate and leaves serving state untouched.
+pub fn stage_candidate[H, S, O](
+    mut o: Owner[H, S, O],
+    order: types.PrepareOrder,
+    take candidate: H,
+    candidate_digest: Inline[u8, 32],
+    validate: scoped[view] fn(H) -> bool,
+) -> Result[(), types.StageError] {
+    if o.stage != Serving {
+        return Error(NotServing)
+    }
+    if order.group_id != o.group_id {
+        return Error(WrongGroup)
+    }
+    if order.target_generation != o.generation + 1 {
+        return Error(TargetGenerationMismatch(
+            expected: o.generation + 1,
+            got: order.target_generation,
+        ))
+    }
+    if candidate_digest != order.target_digest {
+        return Error(CandidateDigestMismatch)
+    }
+    let byte_limit = o.bounds.migration_byte_limit
+    let step_limit = o.bounds.migration_step_limit
+    let run = {
+        let cand_view = view candidate
+        bound bytes byte_limit {
+            isolate(
+                fn() -> Result[bool, OutOfTime] {
+                    bound steps step_limit {
+                        validate(cand_view)
+                    }
+                },
+            )
+        }
+    }
+    match take run {
+        Error(_) => return Error(ValidationCapacity),
+        Ok(Error(_)) => return Error(ValidationCapacity),
+        Ok(Ok(Error(take causes))) => {
+            if causes_has_capacity(causes) {
+                return Error(ValidationCapacity)
+            }
+            return Error(ValidationFaulted)
+        },
+        Ok(Ok(Ok(Error(_)))) => return Error(ValidationTimedOut),
+        Ok(Ok(Ok(Ok(false)))) => return Error(ValidationRejected),
+        Ok(Ok(Ok(Ok(true)))) => (),
+    }
+    o.staged_attempt = Some(order.attempt)
+    o.staged_target_gen = order.target_generation
+    o.staged_digest = candidate_digest
+    let _ = replace(mut o.staged_handle, Some(take candidate))
+    o.stage = Prepared
+    Ok(())
+}
+
+// Phase 1 helper for pre-activated `CodeSlot[F]` candidates: maps any
+// `code.ActivateError` (`WrongPool`, `Stale`, `Capacity`) into a pre-decision
+// refusal leaving the live serving handle untouched.
+pub fn stage_prepared_result[H, S, O](
+    mut o: Owner[H, S, O],
+    order: types.PrepareOrder,
+    take prepared: Result[H, code.ActivateError],
+    candidate_digest: Inline[u8, 32],
+    validate: scoped[view] fn(H) -> bool,
+) -> Result[(), types.StageError] {
+    match take prepared {
+        Ok(take cand) => stage_candidate(mut o, order, take cand, candidate_digest, validate),
+        Error(act_err) => Error(types.stage_error_from_activate(act_err)),
+    }
+}
+
+// Phase 2 (Close old intake): seal intake at the local owner boundary.
+// From this point on, no new old-generation work can be admitted.
+pub fn close_intake[H, S, O](mut o: Owner[H, S, O]) -> Result[(), types.OwnerError] noalloc {
+    if o.stage != Prepared {
+        return Error(WrongStage)
+    }
+    o.stage = IntakeClosed
+    if list.len(o.live_tickets) == 0 {
+        writer.set_staging_closed(mut o.final_writer, true)
+    }
+    Ok(())
+}
+
+// Admit incoming work at the owner boundary, minting an exact one-use ticket
+// tracked in `o.live_tickets`.
+// - In `Serving` / `Prepared`: admits on current generation up to `max_in_flight`.
+// - In `IntakeClosed` / `Ready`: never admits on old generation; either enqueues
+//   in the separately bounded wait queue or returns `IntakeClosedRetryable`.
+// - In `Stopped`: refuses with `OwnerIsStopped`.
+pub fn admit_work[H, S, O](
+    mut o: Owner[H, S, O],
+    enqueue_if_closed: bool,
+    work_tag: u64,
+) -> Result[AdmittedWork, types.IntakeError] noalloc {
+    match o.stage {
+        Stopped => return Error(OwnerIsStopped),
+        IntakeClosed => {
+            if enqueue_if_closed && o.bounds.max_intake_queue > 0 {
+                match deque.push_back_within(mut o.wait_queue, work_tag) {
+                    Ok(()) => return Error(QueuedForNextGeneration),
+                    Error(_) => return Error(WaitQueueFull),
+                }
+            }
+            return Error(IntakeClosedRetryable)
+        },
+        Ready => {
+            if enqueue_if_closed && o.bounds.max_intake_queue > 0 {
+                match deque.push_back_within(mut o.wait_queue, work_tag) {
+                    Ok(()) => return Error(QueuedForNextGeneration),
+                    Error(_) => return Error(WaitQueueFull),
+                }
+            }
+            return Error(IntakeClosedRetryable)
+        },
+        _ => (),
+    }
+    if list.len(o.live_tickets) >= o.bounds.max_in_flight {
+        return Error(InFlightBoundExceeded)
+    }
+    let eid = o.next_effect_id
+    o.next_effect_id += 1
+    let gen = o.generation
+    if !list.push_within(mut o.live_tickets, LiveTicket(effect_id: eid, generation: gen)) {
+        return Error(InFlightBoundExceeded)
+    }
+    Ok(AdmittedWork(group_id: o.group_id, owner_id: o.owner_id, effect_id: eid, generation: gen))
+}
+
+// Pop one queued work tag after the owner has returned to `Serving`.
+pub fn pop_queued_work[H, S, O](mut o: Owner[H, S, O]) -> Option[u64] noalloc {
+    if o.stage != Serving {
+        return None
+    }
+    deque.pop_front(mut o.wait_queue)
+}
+
+// Complete an admitted call, updating local state and staging its output at
+// the owner's bound `FinalWriter` atomically.
+// Checks live ticket identity and writer capacity BEFORE mutating state or
+// consuming the ticket.
+pub fn finish_call_and_stage_output[H, S, O](
+    mut o: Owner[H, S, O],
+    ticket: AdmittedWork,
+    take next_state: S,
+    take output: O,
+    total_bytes: u64,
+) -> Result[(), types.OwnerError] {
+    if o.stage == Stopped || o.stage == Ready {
+        return Error(WrongStage)
+    }
+    let idx = validate_live_ticket(o, ticket)?
+    match writer.stage_effect(
+        mut o.final_writer,
+        o.owner_id,
+        ticket.effect_id,
+        ticket.generation,
+        total_bytes,
+        take output,
+    ) {
+        Error(e) => return Error(WriterRefused(e)),
+        Ok(()) => (),
+    }
+    consume_live_ticket_at(mut o, idx)
+    let _ = replace(mut o.active_state, Some(take next_state))
+    o.state_version += 1
+    if o.stage == IntakeClosed && list.len(o.live_tickets) == 0 {
+        writer.set_staging_closed(mut o.final_writer, true)
+    }
+    Ok(())
+}
+
+// Complete an admitted call that produces no external output effect.
+pub fn finish_call_without_output[H, S, O](
+    mut o: Owner[H, S, O],
+    ticket: AdmittedWork,
+    take next_state: S,
+) -> Result[(), types.OwnerError] {
+    if o.stage == Stopped || o.stage == Ready {
+        return Error(WrongStage)
+    }
+    let idx = validate_live_ticket(o, ticket)?
+    consume_live_ticket_at(mut o, idx)
+    let _ = replace(mut o.active_state, Some(take next_state))
+    o.state_version += 1
+    if o.stage == IntakeClosed && list.len(o.live_tickets) == 0 {
+        writer.set_staging_closed(mut o.final_writer, true)
+    }
+    Ok(())
+}
+
+// Abort an admitted call before any state mutation or output staging,
+// consuming that exact live ticket only.
+pub fn abort_call[H, S, O](
+    mut o: Owner[H, S, O],
+    ticket: AdmittedWork,
+) -> Result[(), types.OwnerError] noalloc {
+    let idx = validate_live_ticket(o, ticket)?
+    consume_live_ticket_at(mut o, idx)
+    if o.stage == IntakeClosed && list.len(o.live_tickets) == 0 {
+        writer.set_staging_closed(mut o.final_writer, true)
+    }
+    Ok(())
+}
+
+// Phase 3 (Settle at the bound FinalWriter + freeze final state + checked migration).
+// Refuses while any live admitted ticket is still running OR any effect is still
+// unsettled (`Queued`, `Dequeued`, or `PartiallyTransmitted`) on `o.final_writer`.
+// Locks writer staging when settled. On migration failure, keeps old state
+// untouched, keeps intake closed pending coordinator abort, and returns
+// `MigrationFailed(err, VoteRefuse(...))`.
+pub fn settle_and_migrate[H, S, O](
+    mut o: Owner[H, S, O],
+    migrate: scoped[view] fn(S, u64) -> Result[S, String],
+) -> Result[types.ControlMessage, types.OwnerError] {
+    if o.stage != IntakeClosed {
+        return Error(WrongStage)
+    }
+    let attempt = match o.staged_attempt {
+        Some(a) => a,
+        None => return Error(WrongStage),
+    }
+    let running = list.len(o.live_tickets)
+    if running > 0 {
+        return Error(CallsStillRunning(running))
+    }
+    writer.set_staging_closed(mut o.final_writer, true)
+    let unsettled = writer.unsettled_for_generation(o.final_writer, o.generation)
+    if unsettled > 0 {
+        return Error(EffectsUnsettled(unsettled))
+    }
+    let byte_limit = o.bounds.migration_byte_limit
+    let step_limit = o.bounds.migration_step_limit
+    let frozen_ver = o.state_version
+    let owner_id = o.owner_id
+    let gid = o.group_id
+    let target_digest = o.staged_digest
+    let run = match o.active_state {
+        None => return Error(MissingState),
+        Some(st) => {
+            bound bytes byte_limit {
+                isolate(
+                    fn() -> Result[Result[S, String], OutOfTime] {
+                        bound steps step_limit {
+                            migrate(st, frozen_ver)
+                        }
+                    },
+                )
+            }
+        },
+    }
+    let migrated = match take run {
+        Error(_) => {
+            return Error(MigrationFailed(
+                Capacity,
+                VoteRefuse(
+                    group_id: gid,
+                    owner: owner_id,
+                    attempt: attempt,
+                    target_digest: target_digest,
+                    reason: CapacityRefused,
+                ),
+            ))
+        },
+        Ok(Error(_)) => {
+            return Error(MigrationFailed(
+                Capacity,
+                VoteRefuse(
+                    group_id: gid,
+                    owner: owner_id,
+                    attempt: attempt,
+                    target_digest: target_digest,
+                    reason: CapacityRefused,
+                ),
+            ))
+        },
+        Ok(Ok(Error(take causes))) => {
+            if causes_has_capacity(causes) {
+                return Error(MigrationFailed(
+                    Capacity,
+                    VoteRefuse(
+                        group_id: gid,
+                        owner: owner_id,
+                        attempt: attempt,
+                        target_digest: target_digest,
+                        reason: CapacityRefused,
+                    ),
+                ))
+            }
+            return Error(MigrationFailed(
+                Faulted,
+                VoteRefuse(
+                    group_id: gid,
+                    owner: owner_id,
+                    attempt: attempt,
+                    target_digest: target_digest,
+                    reason: MigrationFailed,
+                ),
+            ))
+        },
+        Ok(Ok(Ok(Error(_)))) => {
+            return Error(MigrationFailed(
+                TimedOut,
+                VoteRefuse(
+                    group_id: gid,
+                    owner: owner_id,
+                    attempt: attempt,
+                    target_digest: target_digest,
+                    reason: MigrationFailed,
+                ),
+            ))
+        },
+        Ok(Ok(Ok(Ok(Error(take msg))))) => {
+            return Error(MigrationFailed(
+                Rejected(take msg),
+                VoteRefuse(
+                    group_id: gid,
+                    owner: owner_id,
+                    attempt: attempt,
+                    target_digest: target_digest,
+                    reason: MigrationFailed,
+                ),
+            ))
+        },
+        Ok(Ok(Ok(Ok(Ok(take next))))) => next,
+    }
+    let _ = replace(mut o.migrated_state, Some(take migrated))
+    o.stage = Ready
+    Ok(VoteReady(
+        group_id: gid,
+        owner: owner_id,
+        attempt: attempt,
+        target_digest: target_digest,
+        frozen_version: frozen_ver,
+    ))
+}
+
+// Phase 5 (Observe decision & resume):
+// - While coordinator decision is still Pending/Idle (or missing): returns
+//   `StillUndecided` and remains strictly closed.
+// - On `Committed`: installs already-prepared local handle and migrated state
+//   without any fallible activation, moves old handle/state to retired slot
+//   bound to `(attempt, decision_digest)`, advances the bound writer's
+//   generation floor and unseals staging for the new generation, and returns
+//   `AppliedCommit(gen, ReleaseAck(..., ResumedNew))`.
+// - On `Aborted`: drops staged handle/state, preserves old handle/state/gen,
+//   unseals staging and reopens old intake, and returns
+//   `AppliedAbort(old_gen, ReleaseAck(..., KeptOld))`.
+pub fn observe_decision[H, S, O](
+    mut o: Owner[H, S, O],
+) -> Result[types.DecisionObservation, types.OwnerError] {
+    if o.stage == Stopped {
+        return Error(WrongStage)
+    }
+    let attempt = match o.staged_attempt {
+        Some(a) => a,
+        None => return Ok(StillUndecided),
+    }
+    let snap = posted.read(o.epoch_reader)
+    if snap.value.group_id != o.group_id || snap.value.attempt != attempt {
+        return Ok(StillUndecided)
+    }
+    match snap.value.decision {
+        Idle => Ok(StillUndecided),
+        Pending => Ok(StillUndecided),
+        Committed => {
+            if o.stage != Ready {
+                return Error(WrongStage)
+            }
+            let new_handle = match replace(mut o.staged_handle, None) {
+                Some(take h) => h,
+                None => return Error(MissingState),
+            }
+            let new_state = match replace(mut o.migrated_state, None) {
+                Some(take s) => s,
+                None => return Error(MissingState),
+            }
+            let old_handle = replace(mut o.active_handle, Some(take new_handle))
+            let old_state = replace(mut o.active_state, Some(take new_state))
+            let _ = replace(mut o.retired_handle, take old_handle)
+            let _ = replace(mut o.retired_state, take old_state)
+            let dec_digest = types.compute_decision_digest(
+                o.group_id,
+                attempt,
+                snap.value.generation,
+                snap.value.target_digest,
+                true,
+            )
+            o.retired_attempt = Some(attempt)
+            o.retired_decision_digest = dec_digest
+            o.active_digest = o.staged_digest
+            o.generation = snap.value.generation
+            o.staged_attempt = None
+            o.stage = Serving
+            writer.advance_generation_floor(mut o.final_writer, o.generation)
+            writer.set_staging_closed(mut o.final_writer, false)
+            Ok(AppliedCommit(
+                generation: o.generation,
+                ack: ReleaseAck(
+                    group_id: o.group_id,
+                    owner: o.owner_id,
+                    attempt: attempt,
+                    generation: o.generation,
+                    outcome: ResumedNew,
+                ),
+            ))
+        },
+        Aborted => {
+            let _ = replace(mut o.staged_handle, None)
+            let _ = replace(mut o.migrated_state, None)
+            o.staged_attempt = None
+            o.stage = Serving
+            writer.set_staging_closed(mut o.final_writer, false)
+            Ok(AppliedAbort(
+                generation: o.generation,
+                ack: ReleaseAck(
+                    group_id: o.group_id,
+                    owner: o.owner_id,
+                    attempt: attempt,
+                    generation: o.generation,
+                    outcome: KeptOld,
+                ),
+            ))
+        },
+    }
+}
+
+// Handle owner failure/loss (especially right after coordinator commit).
+// Drops live and staged handles/state, clears live tickets, seals writer
+// staging, transitions to `Stopped`, pins the committed generation floor so
+// recovery can never reopen an old version, and emits `StoppedPostCommit`.
+pub fn mark_lost[H, S, O](mut o: Owner[H, S, O]) -> types.ControlMessage {
+    let snap = posted.read(o.epoch_reader)
+    let _ = replace(mut o.active_handle, None)
+    let _ = replace(mut o.active_state, None)
+    let _ = replace(mut o.staged_handle, None)
+    let _ = replace(mut o.migrated_state, None)
+    list.clear(mut o.live_tickets)
+    writer.set_staging_closed(mut o.final_writer, true)
+    let required_gen = if snap.value.generation > o.generation {
+        snap.value.generation
+    } else {
+        o.generation
+    }
+    let attempt = match o.staged_attempt {
+        Some(a) => a,
+        None => snap.value.attempt,
+    }
+    o.staged_attempt = None
+    o.stopped_committed_gen = Some(required_gen)
+    o.stage = Stopped
+    ReleaseAck(
+        group_id: o.group_id,
+        owner: o.owner_id,
+        attempt: attempt,
+        generation: required_gen,
+        outcome: StoppedPostCommit,
+    )
+}
+
+// Recover a `Stopped` owner.
+// Strict invariant: recovery succeeds ONLY on the committed generation (with
+// matching digest and valid handle) while decision is not Pending. Any attempt
+// to recover on an older generation returns `OldGenerationForbidden` and leaves
+// the owner `Stopped`.
+pub fn recover_stopped[H, S, O](
+    mut o: Owner[H, S, O],
+    recovery_generation: u64,
+    take handle: H,
+    handle_digest: Inline[u8, 32],
+    take state: S,
+    validate: scoped[view] fn(H) -> bool,
+) -> Result[(), types.RecoveryError] {
+    if o.stage != Stopped {
+        return Error(NotStopped)
+    }
+    let snap = posted.read(o.epoch_reader)
+    if snap.value.decision == Pending {
+        return Error(DecisionAmbiguous)
+    }
+    let floor = match o.stopped_committed_gen {
+        Some(g) => {
+            if snap.value.generation > g {
+                snap.value.generation
+            } else {
+                g
+            }
+        },
+        None => snap.value.generation,
+    }
+    if recovery_generation < floor {
+        return Error(OldGenerationForbidden(requested: recovery_generation, required: floor))
+    }
+    if recovery_generation > floor {
+        return Error(FutureGenerationForbidden(requested: recovery_generation, committed: floor))
+    }
+    if snap.value.decision == Committed && handle_digest != snap.value.target_digest {
+        return Error(RecoveryDigestMismatch)
+    }
+    let byte_limit = o.bounds.migration_byte_limit
+    let step_limit = o.bounds.migration_step_limit
+    let run = {
+        let h_view = view handle
+        bound bytes byte_limit {
+            isolate(
+                fn() -> Result[bool, OutOfTime] {
+                    bound steps step_limit {
+                        validate(h_view)
+                    }
+                },
+            )
+        }
+    }
+    match take run {
+        Error(_) => return Error(ValidationFailed(ValidationCapacity)),
+        Ok(Error(_)) => return Error(ValidationFailed(ValidationCapacity)),
+        Ok(Ok(Error(take causes))) => {
+            if causes_has_capacity(causes) {
+                return Error(ValidationFailed(ValidationCapacity))
+            }
+            return Error(ValidationFailed(ValidationFaulted))
+        },
+        Ok(Ok(Ok(Error(_)))) => return Error(ValidationFailed(ValidationTimedOut)),
+        Ok(Ok(Ok(Ok(false)))) => return Error(ValidationFailed(ValidationRejected)),
+        Ok(Ok(Ok(Ok(true)))) => (),
+    }
+    let _ = replace(mut o.active_handle, Some(take handle))
+    let _ = replace(mut o.active_state, Some(take state))
+    o.active_digest = handle_digest
+    o.generation = recovery_generation
+    o.stopped_committed_gen = None
+    o.stage = Serving
+    writer.advance_generation_floor(mut o.final_writer, o.generation)
+    writer.set_staging_closed(mut o.final_writer, false)
+    Ok(())
+}
+
+// Reclaim retired generation handle and state ONLY when presented with a valid
+// `coordinator.ReleaseCertificate` minted for this owner's exact group,
+// retired attempt, and committed decision digest.
+pub fn reclaim_retired[H, S, O](
+    mut o: Owner[H, S, O],
+    cert: coordinator.ReleaseCertificate,
+) -> Result[bool, types.OwnerError] {
+    let expected_attempt = match o.retired_attempt {
+        Some(a) => a,
+        None => return Ok(false),
+    }
+    if coordinator.cert_group_id(cert) != o.group_id {
+        return Error(ReleaseWrongGroup)
+    }
+    let got_attempt = coordinator.cert_attempt(cert)
+    if got_attempt != expected_attempt {
+        return Error(ReleaseWrongAttempt(expected: expected_attempt, got: got_attempt))
+    }
+    if coordinator.cert_decision_digest(cert) != o.retired_decision_digest {
+        return Error(ReleaseDigestMismatch)
+    }
+    let had_retired = has_retired(o)
+    let _ = replace(mut o.retired_handle, None)
+    let _ = replace(mut o.retired_state, None)
+    o.retired_attempt = None
+    o.retired_decision_digest = types.zero_digest()
+    Ok(had_retired)
+}

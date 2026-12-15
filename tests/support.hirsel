@@ -1,0 +1,158 @@
+// Independently invented synthetic fixtures for coordinated group replacement laws.
+
+pub type LedgerState: key + shareable + cross {
+    gen_tag: u64,
+    total: u64,
+    items: u64
+}
+
+pub type LedgerOutput: key + shareable + cross {
+    gen_tag: u64,
+    seq: u64,
+    value: u64
+}
+
+pub type LedgerOwner = owner.Owner[
+    code_handle.LocalCode[fn(LedgerState, u64) -> (LedgerState, LedgerOutput)],
+    LedgerState,
+    LedgerOutput,
+]
+
+pub fn step_v1(s: LedgerState, input: u64) -> (LedgerState, LedgerOutput) {
+    let val = input + 10
+    let next = LedgerState(gen_tag: 1, total: s.total + val, items: s.items + 1)
+    let out = LedgerOutput(gen_tag: 1, seq: next.items, value: val)
+    (next, out)
+}
+
+pub fn step_v2(s: LedgerState, input: u64) -> (LedgerState, LedgerOutput) {
+    let val = input * 100
+    let next = LedgerState(gen_tag: 2, total: s.total + val, items: s.items + 1)
+    let out = LedgerOutput(gen_tag: 2, seq: next.items, value: val)
+    (next, out)
+}
+
+pub fn step_v3(s: LedgerState, input: u64) -> (LedgerState, LedgerOutput) {
+    let val = input + 1000
+    let next = LedgerState(gen_tag: 3, total: s.total + val, items: s.items + 1)
+    let out = LedgerOutput(gen_tag: 3, seq: next.items, value: val)
+    (next, out)
+}
+
+pub fn make_v1() -> code_handle.LocalCode[fn(LedgerState, u64) -> (LedgerState, LedgerOutput)] {
+    code_handle.wrap_code(code.bind(step_v1), b"ledger-v1")
+}
+
+pub fn make_v2() -> code_handle.LocalCode[fn(LedgerState, u64) -> (LedgerState, LedgerOutput)] {
+    code_handle.wrap_code(code.bind(step_v2), b"ledger-v2")
+}
+
+pub fn make_v3() -> code_handle.LocalCode[fn(LedgerState, u64) -> (LedgerState, LedgerOutput)] {
+    code_handle.wrap_code(code.bind(step_v3), b"ledger-v3")
+}
+
+pub fn make_v1_reversal() -> code_handle.LocalCode[
+    fn(LedgerState, u64) -> (LedgerState, LedgerOutput),
+] {
+    code_handle.wrap_code(code.bind(step_v1), b"ledger-v1-reversal")
+}
+
+pub fn initial_state(seed: u64) -> LedgerState noalloc {
+    LedgerState(gen_tag: 1, total: seed, items: 0)
+}
+
+pub fn default_bounds() -> types.ResourceBounds noalloc {
+    types.ResourceBounds(
+        max_intake_queue: 4,
+        max_in_flight: 4,
+        max_output_slots: 8,
+        max_control_messages: 16,
+        migration_byte_limit: 65536,
+        migration_step_limit: 50000,
+        step_byte_limit: 65536,
+        step_step_limit: 50000,
+    )
+}
+
+pub fn new_owner(
+    owner_id: u32,
+    initial_generation: u64,
+    take initial_handle: code_handle.LocalCode[fn(LedgerState, u64) -> (LedgerState, LedgerOutput)],
+    initial_digest: Inline[u8, 32],
+    initial_state: LedgerState,
+    bounds: types.ResourceBounds,
+    take epoch_reader: Reader[types.EpochSnapshot],
+) -> LedgerOwner {
+    result
+        .unwrap(owner.new(
+        owner_id,
+        initial_generation,
+        take initial_handle,
+        initial_digest,
+        initial_state,
+        bounds,
+        take epoch_reader,
+    ))
+}
+
+pub fn accept_code(
+    _h: code_handle.LocalCode[fn(LedgerState, u64) -> (LedgerState, LedgerOutput)],
+) -> bool {
+    true
+}
+
+pub fn reject_code(
+    _h: code_handle.LocalCode[fn(LedgerState, u64) -> (LedgerState, LedgerOutput)],
+) -> bool {
+    false
+}
+
+pub fn fault_code(
+    _h: code_handle.LocalCode[fn(LedgerState, u64) -> (LedgerState, LedgerOutput)],
+) -> bool {
+    fail("synthetic validator fault")
+}
+
+pub fn timeout_code(
+    _h: code_handle.LocalCode[fn(LedgerState, u64) -> (LedgerState, LedgerOutput)],
+) -> bool {
+    let mut acc: u64 = 0
+    for i in 0u64 .. 1000000 {
+        acc = int.wrapping_add(acc, i)
+    }
+    acc > 0
+}
+
+pub fn migrate_to_v2(s: LedgerState, version: u64) -> Result[LedgerState, String] {
+    Ok(LedgerState(gen_tag: 2, total: s.total + version * 1000, items: s.items))
+}
+
+pub fn migrate_to_v3(s: LedgerState, _version: u64) -> Result[LedgerState, String] {
+    Ok(LedgerState(gen_tag: 3, total: s.total, items: s.items))
+}
+
+pub fn migrate_to_v1_reversal(s: LedgerState, _version: u64) -> Result[LedgerState, String] {
+    Ok(LedgerState(gen_tag: 1, total: s.total, items: s.items))
+}
+
+pub fn migrate_reject(_s: LedgerState, _version: u64) -> Result[LedgerState, String] {
+    Error("incompatible schema version")
+}
+
+pub fn migrate_fault(_s: LedgerState, _version: u64) -> Result[LedgerState, String] {
+    fail("synthetic migration panic")
+}
+
+pub fn migrate_timeout(_s: LedgerState, _version: u64) -> Result[LedgerState, String] {
+    let mut acc: u64 = 0
+    for i in 0u64 .. 1000000 {
+        acc = int.wrapping_add(acc, i)
+    }
+    Ok(LedgerState(gen_tag: 2, total: acc, items: 0))
+}
+
+pub fn migrate_oom(_s: LedgerState, _version: u64) -> Result[LedgerState, String] {
+    let mut huge: Bytes = list.with_capacity(262144)
+    list.push(mut huge, 1u8)
+    Ok(LedgerState(gen_tag: 2, total: list.len(huge), items: 0))
+}
