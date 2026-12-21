@@ -58,13 +58,11 @@ pub fn run_local_step[S, I, O](
     byte_limit: u64,
     step_limit: u64,
 ) -> Result[(S, O), StepExecError] {
-    let lc = match owner.active_handle(o) {
-        Some(h) => h,
-        None => return Error(NoActiveHandle),
+    let Some(lc) = owner.handle_slot(o) else {
+        return Error(NoActiveHandle)
     }
-    let st = match owner.active_state(o) {
-        Some(s) => s,
-        None => return Error(NoActiveHandle),
+    let Some(st) = owner.state_slot(o) else {
+        return Error(NoActiveHandle)
     }
     let run = bound bytes byte_limit {
         isolate(

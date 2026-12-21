@@ -470,8 +470,12 @@ fn law_failed_migration_modes_abort_cleanly_and_keep_old_state() -> Result[(), (
             _ => fail("expected AllReleased"),
         }
 
-        let s0 = option.unwrap(owner.active_state(o0))
-        let s1 = option.unwrap(owner.active_state(o1))
+        let Some(s0) = owner.state_slot(o0) else {
+            fail("missing active state")
+        }
+        let Some(s1) = owner.state_slot(o1) else {
+            fail("missing active state")
+        }
         assert(s0.gen_tag == 1 && s0.total == 100 && s1.gen_tag == 1 && s1.total == 200)
         let (
             _ns,
@@ -1306,6 +1310,117 @@ fn law_adversarial_identical_label_coordinators_and_unique_member_slots() -> Res
     match coordinator.take_member_slot(mut coord_a, 0) {
         Error(MemberSlotAlreadyIssued(0)) => (),
         _ => fail("expected MemberSlotAlreadyIssued(0) after abort"),
+    }
+    Ok(())
+}
+
+fn decision_ack(mut member: support.LedgerOwner) -> types.ControlMessage {
+    match result.unwrap(owner.observe_decision(mut member)) {
+        AppliedCommit(generation: 2, ack) => ack,
+        AppliedAbort(generation: 1, ack) => ack,
+        _ => fail("owner did not adopt the published decision"),
+    }
+}
+
+fn observation(c: coordinator.Coordinator) -> String {
+    let certified = if coordinator.release_certificate(c, 1) == None {
+        0u64
+    } else {
+        1u64
+    }
+    "<<\(coordinator.current_generation(c)),\(coordinator.commits_published(c)),\(coordinator.aborts_published(c)),\(certified)>>"
+}
+
+// Each trace includes two duplicate deliveries. Neither may advance the quorum.
+@test
+fn quorum_release_traces(out: Stdout) -> Result[(), ()] waits {
+    for first in 0u64 .. 2 {
+        for refuse in 0u64 .. 2 {
+            for release in 0u64 .. 2 {
+                let old = code_handle.digest(support.make_v1())
+                let new = code_handle.digest(support.make_v2())
+                let mut c = result
+                    .unwrap(coordinator.new(b"quorum", 2, 1, old, support.default_bounds()))
+                let mut a = support.new_owner(
+                    result.unwrap(coordinator.take_member_slot(mut c, int.narrow(first))),
+                    support.make_v1(),
+                    old,
+                    support.initial_state(10),
+                )
+                let mut b = support.new_owner(
+                    result.unwrap(coordinator.take_member_slot(mut c, int.narrow(1 - first))),
+                    support.make_v1(),
+                    old,
+                    support.initial_state(20),
+                )
+                let order = result.unwrap(coordinator.begin_attempt(mut c, new))
+                result
+                    .unwrap(owner.stage_candidate(
+                    mut a,
+                    order,
+                    support.make_v2(),
+                    new,
+                    support.accept_code,
+                ))
+                result
+                    .unwrap(owner.stage_candidate(
+                    mut b,
+                    order,
+                    support.make_v2(),
+                    new,
+                    support.accept_code,
+                ))
+                result.unwrap(owner.close_intake(mut a))
+                result.unwrap(owner.close_intake(mut b))
+                let one = result.unwrap(owner.settle_and_migrate(mut a, support.migrate_to_v2))
+                let two = if refuse == 1 {
+                    owner.make_refuse_vote(b, order, MigrationFailed)
+                } else {
+                    result.unwrap(owner.settle_and_migrate(mut b, support.migrate_to_v2))
+                }
+                let Recorded(
+                    ready_count: 1,
+                    required: 2,
+                ) = coordinator.apply_vote(mut c, one) else {
+                    fail("first vote")
+                }
+                let v1 = observation(c)
+                assert(coordinator.apply_vote(mut c, one) == DuplicateVote)
+                let v2 = observation(c)
+                match coordinator.apply_vote(mut c, two) {
+                    QuorumCommitted(..) => assert(refuse == 0),
+                    RefusedAborted(reason: MigrationFailed, ..) => assert(refuse == 1),
+                    _ => fail("decision"),
+                }
+                let v3 = observation(c)
+                let a1 = decision_ack(mut a)
+                let a2 = decision_ack(mut b)
+                let (x, y) = if release == first {
+                    (a1, a2)
+                } else {
+                    (a2, a1)
+                }
+                let AckRecorded(
+                    ack_count: 1,
+                    required: 2,
+                ) = coordinator.apply_release_ack(mut c, x) else {
+                    fail("first ack")
+                }
+                let v4 = observation(c)
+                assert(coordinator.apply_release_ack(mut c, x) == DuplicateAck)
+                let v5 = observation(c)
+                let AllReleased(cert) = coordinator.apply_release_ack(mut c, y) else {
+                    fail("certificate")
+                }
+                assert(coordinator.cert_generation(cert) == 2 - refuse)
+                assert(coordinator.release_certificate(c, 1) == Some(cert))
+                let v6 = observation(c)
+                result
+                    .unwrap(stdout.write(
+                    out, "<<\(first),\(refuse),\(release),<<\(v1),\(v2),\(v3),\(v4),\(v5),\(v6)>>>>\n",
+                ))
+            }
+        }
     }
     Ok(())
 }

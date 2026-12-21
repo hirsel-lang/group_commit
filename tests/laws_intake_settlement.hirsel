@@ -301,7 +301,9 @@ fn law_delayed_effect_after_dequeue_blocks_settlement_until_final_commit() -> Re
             hand_sum += rec.payload.value
         }
     }
-    let st = option.unwrap(owner.active_state(o))
+    let Some(st) = owner.state_slot(o) else {
+        fail("missing active state")
+    }
     assert(hand_sum == 27)
     assert(st.gen_tag == 2 && st.total == hand_sum + 2 * 1000 && st.items == 2)
     assert(owner.writer_no_old_commit_after_publish(o))
@@ -762,7 +764,9 @@ fn law_bounded_consumable_output_cycles_above_capacity_and_backpressure() -> Res
     assert(owner.writer_total_committed(o) + owner.writer_total_recoveries(o) == 20)
     assert(owner.writer_pending_slots_allocated(o) <= 3)
     assert(owner.writer_committed_buffered(o) == 0 && owner.writer_recovery_buffered(o) == 0)
-    let final_st = option.unwrap(owner.active_state(o))
+    let Some(final_st) = owner.state_slot(o) else {
+        fail("missing active state")
+    }
     assert(final_st.total == 410 && final_st.items == 20)
     Ok(())
 }

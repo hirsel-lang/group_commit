@@ -151,13 +151,13 @@ type GroupUnitReport: cross {
 
 fn group_owner_unit(take init: GroupUnitInit) -> GroupUnitReport waits {
     let GroupUnitInit(
-        slot: slot,
+        slot: take slot,
         stall_before_commit: stall_before_commit,
         bounds: bounds,
         to_coord: to_coord,
         handles_out: handles_out,
         stalled_signal: stalled_signal,
-    ) = init
+    ) = take init
     let owner_id = coordinator.slot_owner_id(slot)
 
     let (

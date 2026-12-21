@@ -897,3 +897,11 @@ pub fn reclaim_retired[H, S, O](
     o.retired_decision_digest = types.zero_digest()
     Ok(had_retired)
 }
+
+pkg fn handle_slot[H, S, O](o: Owner[H, S, O]) -> View[Option[H]] in o noalloc {
+    view o.active_handle
+}
+
+pkg fn state_slot[H, S, O](o: Owner[H, S, O]) -> View[Option[S]] in o noalloc {
+    view o.active_state
+}

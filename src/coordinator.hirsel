@@ -57,8 +57,8 @@ pkg fn unpack_member_slot(
         owner_id: oid,
         initial_generation: gen,
         bounds: b,
-        epoch_reader: rdr,
-    ) = slot
+        epoch_reader: take rdr,
+    ) = take slot
     (gid, oid, gen, b, take rdr)
 }
 
