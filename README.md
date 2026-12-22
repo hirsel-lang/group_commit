@@ -19,5 +19,5 @@ stopped gets it from `mark_lost`.
 
 ## Cost
 
-A grouped replacement takes about 4 to 7 µs per owner, against 1 to 2.5 µs for replacing the same
-owner independently. See [`bench`](bench/README.md).
+A grouped replacement takes about twice the instructions per owner of replacing the same owner
+independently, and 3.7 times in a group of one. See [`bench`](bench/README.md).
