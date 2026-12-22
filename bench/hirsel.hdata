@@ -1,0 +1,12 @@
+pkg_v1.Package(
+    name: "local/group_commit_bench",
+    version: "1.0.0",
+    min_hirsel: "0.5.1",
+    description: Some("The time a coordinated replacement takes against replacing the same owners independently."),
+    charge: ChargeV1,
+    sources: [("main.hirsel", "main")],
+    dependencies: [
+        ("group_commit", Path(package: "hirsel.ai/group_commit", major: 0, path: "../group_commit", authority: [])),
+    ],
+    program: Some(Program(module: Some("main"), grants: Some([Stdout, Clock]))),
+)

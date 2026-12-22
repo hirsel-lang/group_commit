@@ -1,0 +1,142 @@
+// One round replaces the code of every owner once. Grouped, all owners change together through the
+// coordinator. Alone, each owner changes when it likes. Both validate the candidate and migrate the
+// state under the same limits.
+
+const ROUNDS: u64 = 500
+
+const BATCHES: u64 = 9
+
+type Step = fn(u64, u64) -> (u64, u64)
+
+type Handle = group_commit.code_handle.LocalCode[Step]
+
+type Member = group_commit.owner.Owner[Handle, u64, u64]
+
+type Alone = group_commit.code_handle.IndependentOwner[u64, u64, u64]
+
+fn step(state: u64, input: u64) -> (u64, u64) {
+    (state + input, state)
+}
+
+fn handle() -> Handle {
+    group_commit.code_handle.wrap_code(code.bind(step), b"bench")
+}
+
+fn accept(_h: Handle) -> bool {
+    true
+}
+
+fn carry(state: u64, _version: u64) -> Result[u64, String] {
+    Ok(state)
+}
+
+fn grouped(mut c: group_commit.coordinator.Coordinator, mut owners: List[Member]) {
+    let order = result
+        .unwrap(group_commit.coordinator.begin_attempt(
+        mut c,
+        group_commit.code_handle.digest(handle()),
+    ))
+    let n = list.len(owners)
+    for i in 0u64 .. n {
+        let next = handle()
+        let digest = group_commit.code_handle.digest(next)
+        result
+            .unwrap(group_commit.owner.stage_candidate(
+            mut owners[i],
+            order,
+            take next,
+            digest,
+            accept,
+        ))
+        result.unwrap(group_commit.owner.close_intake(mut owners[i]))
+    }
+    for i in 0u64 .. n {
+        let vote = result.unwrap(group_commit.owner.settle_and_migrate(mut owners[i], carry))
+        let _ = group_commit.coordinator.apply_vote(mut c, vote)
+    }
+    for i in 0u64 .. n {
+        match result.unwrap(group_commit.owner.observe_decision(mut owners[i])) {
+            AppliedCommit(ack: ack, ..) => {
+                let _ = group_commit.coordinator.apply_release_ack(mut c, ack)
+            },
+            _ => fail("the group did not commit"),
+        }
+    }
+    let attempt = group_commit.coordinator.current_attempt(c)
+    let cert = option.unwrap(group_commit.coordinator.release_certificate(c, attempt))
+    for i in 0u64 .. n {
+        assert(result.unwrap(group_commit.owner.reclaim_retired(mut owners[i], cert)))
+    }
+}
+
+fn alone(mut owners: List[Alone]) {
+    for i in 0u64 .. list.len(owners) {
+        let _ = result
+            .unwrap(group_commit.code_handle.independent_replace(
+            mut owners[i],
+            handle(),
+            accept,
+            carry,
+        ))
+    }
+}
+
+fn faster(best: u64, took: u64) -> u64 {
+    if took < best {
+        took
+    } else {
+        best
+    }
+}
+
+pub fn main(clock: Clock, out: Stdout) -> Result[(), WriteError] waits {
+    let bounds = group_commit.types.ResourceBounds(
+        max_intake_queue: 4,
+        max_in_flight: 4,
+        max_output_slots: 8,
+        max_control_messages: 128,
+        migration_byte_limit: 65536,
+        migration_step_limit: 50000,
+        step_byte_limit: 65536,
+        step_step_limit: 50000,
+    )
+    stdout.write(out, "| Owners | Grouped ns per owner | Alone ns per owner |\n|---:|---:|---:|\n")?
+    for n in [1u64, 2u64, 8u64, 32u64] {
+        let first = group_commit.code_handle.digest(handle())
+        let mut c = result
+            .unwrap(group_commit.coordinator.new(b"bench", int.narrow(n), 1, first, bounds))
+        let mut members: List[Member] = list.new()
+        let mut others: List[Alone] = list.new()
+        for i in 0u64 .. n {
+            let slot = result
+                .unwrap(group_commit.coordinator.take_member_slot(mut c, int.narrow(i)))
+            list.push(
+                mut members,
+                result.unwrap(group_commit.owner.new(take slot, handle(), first, i)),
+            )
+            list.push(
+                mut others,
+                group_commit.code_handle.new_independent(handle(), i, 65536, 50000),
+            )
+        }
+        let mut best_grouped: u64 = 0xFFFF_FFFF_FFFF
+        let mut best_alone: u64 = 0xFFFF_FFFF_FFFF
+        for _ in 0u64 .. BATCHES {
+            let t0 = host.mono_ns(clock)
+            for _ in 0u64 .. ROUNDS {
+                grouped(mut c, mut members)
+            }
+            let t1 = host.mono_ns(clock)
+            for _ in 0u64 .. ROUNDS {
+                alone(mut others)
+            }
+            let t2 = host.mono_ns(clock)
+            best_grouped = faster(best_grouped, t1 - t0)
+            best_alone = faster(best_alone, t2 - t1)
+        }
+        assert(group_commit.coordinator.current_generation(c) == 1 + ROUNDS * BATCHES)
+        let each = ROUNDS * n
+        stdout.write(out, "| \(n) | \(best_grouped / each) | \(best_alone / each) |\n")?
+    }
+    Ok(())
+}
