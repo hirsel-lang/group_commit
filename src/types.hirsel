@@ -105,6 +105,7 @@ pub type EpochSnapshot: key + shareable + cross {
     attempt: u64,
     target_generation: u64,
     target_digest: Inline[u8, 32],
+    committed_digest: Inline[u8, 32],
     member_count: u32,
     decision: DecisionKind,
     abort_reason: Option[AbortReason]

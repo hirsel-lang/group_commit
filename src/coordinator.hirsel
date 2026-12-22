@@ -110,6 +110,7 @@ pub opaque resource type Coordinator {
     attempt: u64,
     target_generation: u64,
     target_digest: Inline[u8, 32],
+    committed_digest: Inline[u8, 32],
     phase: CoordPhase,
     slot_issued: List[bool],
     votes_seen: List[bool],
@@ -141,6 +142,7 @@ pub fn new(
         attempt: 0,
         target_generation: initial_generation,
         target_digest: initial_digest,
+        committed_digest: initial_digest,
         member_count: member_count,
         decision: Idle,
         abort_reason: None,
@@ -164,6 +166,7 @@ pub fn new(
         attempt: 0,
         target_generation: initial_generation,
         target_digest: initial_digest,
+        committed_digest: initial_digest,
         phase: Idle,
         slot_issued: take slot_issued,
         votes_seen: take votes_seen,
@@ -306,6 +309,7 @@ pub fn begin_attempt(
         attempt: next_attempt,
         target_generation: next_gen,
         target_digest: target_digest,
+        committed_digest: c.committed_digest,
         member_count: c.member_count,
         decision: Pending,
         abort_reason: None,
@@ -358,6 +362,7 @@ pub fn apply_vote(mut c: Coordinator, msg: types.ControlMessage) -> types.VoteSt
             c.ready_count += 1
             if c.ready_count == c.member_count {
                 c.generation = c.target_generation
+                c.committed_digest = c.target_digest
                 c.phase = AwaitingRelease(committed: true)
                 c.commits_published += 1
                 let committed_snap = types.EpochSnapshot(
@@ -366,6 +371,7 @@ pub fn apply_vote(mut c: Coordinator, msg: types.ControlMessage) -> types.VoteSt
                     attempt: c.attempt,
                     target_generation: c.target_generation,
                     target_digest: c.target_digest,
+                    committed_digest: c.committed_digest,
                     member_count: c.member_count,
                     decision: Committed,
                     abort_reason: None,
@@ -418,6 +424,7 @@ pub fn apply_vote(mut c: Coordinator, msg: types.ControlMessage) -> types.VoteSt
                 attempt: c.attempt,
                 target_generation: c.target_generation,
                 target_digest: c.target_digest,
+                committed_digest: c.committed_digest,
                 member_count: c.member_count,
                 decision: Aborted,
                 abort_reason: Some(reason),
@@ -449,6 +456,7 @@ pub fn abort_pending(
         attempt: c.attempt,
         target_generation: c.target_generation,
         target_digest: c.target_digest,
+        committed_digest: c.committed_digest,
         member_count: c.member_count,
         decision: Aborted,
         abort_reason: Some(reason),

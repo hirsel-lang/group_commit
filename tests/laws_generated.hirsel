@@ -1,0 +1,560 @@
+// Generated lifecycles of a whole group, checked against a plain model: a ledger written from the
+// step formulas, a set of votes and a set of releases. Messages arrive late, out of order and more
+// than once. Owners are lost at any stage.
+
+type Handle = code_handle.LocalCode[
+    fn(support.LedgerState, u64) -> (support.LedgerState, support.LedgerOutput),
+]
+
+type Fate: key + shareable + cross = Live | Cancelled | Unsettled | Settled
+
+type Call: key + shareable + cross {
+    ticket: owner.AdmittedWork,
+    input: u64,
+    version: u64,
+    fate: Fate
+}
+
+type Says: key + shareable + cross = Yes | No | Released
+
+type Letter: key + shareable + cross {
+    from: u64,
+    attempt: u64,
+    says: Says,
+    message: types.ControlMessage,
+    delivered: bool
+}
+
+type Member {
+    total: u64,
+    items: u64,
+    generation: u64,
+    version: u64,
+    voted: u64,
+    calls: List[Call]
+}
+
+type Model {
+    members: List[Member],
+    letters: List[Letter],
+    generation: u64,
+    version: u64,
+    attempt: u64,
+    target: u64,
+    order: Option[types.PrepareOrder],
+    decision: types.DecisionKind,
+    votes: List[bool],
+    acks: List[bool],
+    commits: u64,
+    aborts: u64
+}
+
+// splitmix64.
+fn below(mut g: u64, bound: u64) -> u64 noalloc {
+    g = int.wrapping_add(g, 0x9E37_79B9_7F4A_7C15)
+    let a = int.wrapping_mul(g ^ (g >> 30), 0xBF58_476D_1CE4_E5B9)
+    let b = int.wrapping_mul(a ^ (a >> 27), 0x94D0_49BB_1331_11EB)
+    (b ^ (b >> 31)) % bound
+}
+
+fn handle(version: u64) -> Handle {
+    match version {
+        1 => support.make_v1(),
+        2 => support.make_v2(),
+        _ => support.make_v3(),
+    }
+}
+
+fn priced(version: u64, input: u64) -> u64 noalloc {
+    match version {
+        1 => input + 10,
+        2 => input * 100,
+        _ => input + 1000,
+    }
+}
+
+fn carry_1(s: support.LedgerState, _version: u64) -> Result[support.LedgerState, String] {
+    Ok(support.LedgerState(gen_tag: 1, total: s.total, items: s.items))
+}
+
+fn carry_2(s: support.LedgerState, _version: u64) -> Result[support.LedgerState, String] {
+    Ok(support.LedgerState(gen_tag: 2, total: s.total, items: s.items))
+}
+
+fn carry_3(s: support.LedgerState, _version: u64) -> Result[support.LedgerState, String] {
+    Ok(support.LedgerState(gen_tag: 3, total: s.total, items: s.items))
+}
+
+fn live(m: Member) -> u64 noalloc {
+    let mut n: u64 = 0
+    for c in m.calls {
+        if c.fate == Live {
+            n += 1
+        }
+    }
+    n
+}
+
+fn oldest_unsettled(m: Member) -> u64 noalloc {
+    for i in 0u64 .. list.len(m.calls) {
+        if m.calls[i].fate == Unsettled {
+            return i
+        }
+    }
+    0
+}
+
+fn everyone(flags: List[bool]) -> bool noalloc {
+    for f in flags {
+        if !f {
+            return false
+        }
+    }
+    true
+}
+
+fn send(mut w: Model, from: u64, says: Says, message: types.ControlMessage) {
+    let letter = Letter(
+        from: from,
+        attempt: w.attempt,
+        says: says,
+        message: message,
+        delivered: false,
+    )
+    list.push(mut w.letters, letter)
+}
+
+fn deliver(mut w: Model, mut c: coordinator.Coordinator, at: u64) {
+    let l = w.letters[at]
+    w.letters[at].delivered = true
+    let current = l.attempt == w.attempt
+    if l.says == Released {
+        let counts = current
+            && !everyone(w.acks)
+            && (w.decision == Committed || w.decision == Aborted)
+        if counts {
+            w.acks[l.from] = true
+        }
+        match coordinator.apply_release_ack(mut c, l.message) {
+            AckRecorded(..) => assert(counts && !everyone(w.acks)),
+            AllReleased(cert) => {
+                assert(counts && everyone(w.acks))
+                assert(coordinator.cert_generation(cert) == w.generation)
+            },
+            DuplicateAck => (),
+            StaleAttempt => assert(!current),
+            NotAwaitingRelease => assert(!counts),
+            _ => fail("an owner's release was not understood"),
+        }
+        return
+    }
+    if current && w.decision == Pending && !w.votes[l.from] {
+        w.votes[l.from] = true
+        if l.says == No {
+            w.decision = Aborted
+            w.aborts += 1
+        } else if everyone(w.votes) {
+            w.decision = Committed
+            w.commits += 1
+            w.generation += 1
+            w.version = w.target
+        }
+    }
+    let _ = coordinator.apply_vote(mut c, l.message)
+}
+
+fn admit(mut m: Member, mut o: support.LedgerOwner, input: u64) {
+    let open = owner.stage(o) == Serving || owner.stage(o) == Prepared
+    match owner.admit_work(mut o, false, input) {
+        Ok(ticket) => {
+            assert(open && live(m) < 4)
+            let call = Call(ticket: ticket, input: input, version: m.version, fate: Live)
+            list.push(mut m.calls, call)
+        },
+        Error(_) => assert(!open || live(m) >= 4),
+    }
+}
+
+// Finishing is allowed once, and only for a call that is still live.
+fn finish(mut m: Member, mut o: support.LedgerOwner, at: u64, size: u64) {
+    let call = m.calls[at]
+    let next_total = m.total + priced(call.version, call.input)
+    let (state, output) = if owner.stage(o) == Stopped {
+        (
+            support.LedgerState(gen_tag: 0, total: 0, items: 0),
+            support.LedgerOutput(gen_tag: 0, seq: 0, value: 0),
+        )
+    } else {
+        result.unwrap(code_handle.run_local_step(o, call.input, 65536, 50000))
+    }
+    match owner.finish_call_and_stage_output(mut o, call.ticket, state, output, size) {
+        Ok(()) => {
+            assert(call.fate == Live)
+            m.calls[at].fate = Unsettled
+            m.total = next_total
+            m.items += 1
+        },
+        Error(WriterRefused(OutputBoundExceeded)) => assert(call.fate == Live),
+        Error(_) => assert(call.fate != Live),
+    }
+}
+
+fn cancel(mut m: Member, mut o: support.LedgerOwner, at: u64) {
+    let was_live = m.calls[at].fate == Live
+    assert(result.is_ok(owner.abort_call(mut o, m.calls[at].ticket)) == was_live)
+    if was_live {
+        m.calls[at].fate = Cancelled
+    }
+}
+
+fn paid(mut m: Member, effect: u64, output: support.LedgerOutput) -> u64 {
+    for i in 0u64 .. list.len(m.calls) {
+        let c = m.calls[i]
+        if owner.ticket_effect_id(c.ticket) == effect {
+            assert(c.fate == Unsettled)
+            assert(output.gen_tag == c.version && output.value == priced(c.version, c.input))
+            m.calls[i].fate = Settled
+            return output.value
+        }
+    }
+    fail("an output no call produced")
+}
+
+// Takes every finished output. Each must belong to one call that had not been paid.
+fn drain(mut m: Member, mut o: support.LedgerOwner) {
+    while true {
+        match owner.writer_take_committed(mut o) {
+            Some(take r) => {
+                let _ = paid(mut m, r.effect_id, r.payload)
+            },
+            None => break,
+        }
+    }
+    while true {
+        match owner.writer_take_recovery(mut o) {
+            Some(take r) => {
+                let _ = paid(mut m, r.effect_id, r.payload)
+            },
+            None => break,
+        }
+    }
+}
+
+fn write(mut m: Member, mut o: support.LedgerOwner, at: u64, how: u64) {
+    let call = m.calls[at]
+    let effect = owner.ticket_effect_id(call.ticket)
+    match how {
+        0 => {
+            let _ = owner.writer_write_partial(mut o, effect, 1)
+        },
+        1 => {
+            let _ = owner.writer_commit_local(mut o, effect)
+        },
+        2 => {
+            let _ = owner.writer_enter_recovery(mut o, effect, "stalled")
+        },
+        _ => if result.is_ok(owner.writer_abort_before_commit(mut o, effect)) {
+            assert(call.fate == Unsettled)
+            m.calls[at].fate = Settled
+        },
+    }
+}
+
+fn lose(mut w: Model, mut o: support.LedgerOwner, i: u64) {
+    let message = owner.mark_lost(mut o)
+    for k in 0u64 .. list.len(w.members[i].calls) {
+        if w.members[i].calls[k].fate == Live {
+            w.members[i].calls[k].fate = Cancelled
+        }
+    }
+    match w.decision {
+        Pending => send(mut w, i, No, message),
+        Idle => (),
+        _ => send(mut w, i, Released, message),
+    }
+}
+
+// The ledger is the caller's to keep. Only the committed generation and its code may take it up.
+fn recover(mut w: Model, mut o: support.LedgerOwner, i: u64, generation: u64, version: u64) {
+    let stopped = owner.stage(o) == Stopped
+    let right = stopped
+        && w.decision != Pending
+        && generation == w.generation
+        && version == w.version
+    let code = handle(version)
+    let digest = code_handle.digest(code)
+    let state = support.LedgerState(
+        gen_tag: version,
+        total: w.members[i].total,
+        items: w.members[i].items,
+    )
+    let got = owner.recover_stopped(
+        mut o,
+        generation,
+        take code,
+        digest,
+        state,
+        support.accept_code,
+    )
+    assert(result.is_ok(got) == right)
+    if right {
+        w.members[i].generation = generation
+        w.members[i].version = version
+    }
+}
+
+fn observe(mut w: Model, mut o: support.LedgerOwner, i: u64) {
+    match result.unwrap(owner.observe_decision(mut o)) {
+        StillUndecided => (),
+        AppliedCommit(generation: g, ack: ack) => {
+            assert(w.decision == Committed && g == w.generation)
+            w.members[i].generation = w.generation
+            w.members[i].version = w.version
+            send(mut w, i, Released, ack)
+        },
+        AppliedAbort(generation: g, ack: ack) => {
+            assert(w.decision == Aborted && g == w.generation)
+            send(mut w, i, Released, ack)
+        },
+    }
+}
+
+// One step of the replacement protocol, whichever the owner can take.
+fn advance(mut w: Model, mut o: support.LedgerOwner, i: u64, refuse: bool) {
+    if owner.stage(o) == Stopped {
+        lose(mut w, mut o, i)
+        return
+    }
+    if w.decision != Pending {
+        observe(mut w, mut o, i)
+        return
+    }
+    let order = option.unwrap(w.order)
+    match owner.stage(o) {
+        Serving => if w.members[i].voted < w.attempt {
+            if refuse {
+                w.members[i].voted = w.attempt
+                send(mut w, i, No, owner.make_refuse_vote(o, order, PrepareFailed))
+            } else {
+                let code = handle(w.target)
+                let digest = code_handle.digest(code)
+                result
+                    .unwrap(owner.stage_candidate(
+                    mut o,
+                    order,
+                    take code,
+                    digest,
+                    support.accept_code,
+                ))
+            }
+        },
+        Prepared => result.unwrap(owner.close_intake(mut o)),
+        IntakeClosed => {
+            let ran = match w.target {
+                1 => owner.settle_and_migrate(mut o, carry_1),
+                2 => owner.settle_and_migrate(mut o, carry_2),
+                _ => owner.settle_and_migrate(mut o, carry_3),
+            }
+            match take ran {
+                Ok(vote) => {
+                    assert(live(w.members[i]) == 0)
+                    w.members[i].voted = w.attempt
+                    send(mut w, i, Yes, vote)
+                },
+                Error(CallsStillRunning(n)) => assert(n == live(w.members[i])),
+                Error(EffectsUnsettled(_)) => (),
+                Error(_) => fail("settling refused"),
+            }
+        },
+        _ => observe(mut w, mut o, i),
+    }
+}
+
+fn begin(mut w: Model, mut c: coordinator.Coordinator, target: u64) {
+    let free = w.decision == Idle || everyone(w.acks)
+    match coordinator.begin_attempt(mut c, code_handle.digest(handle(target))) {
+        Ok(order) => {
+            assert(free)
+            w.attempt += 1
+            w.target = target
+            w.order = Some(order)
+            w.decision = Pending
+            for i in 0u64 .. list.len(w.members) {
+                w.votes[i] = false
+                w.acks[i] = false
+            }
+        },
+        Error(_) => assert(!free),
+    }
+}
+
+fn check(w: Model, c: coordinator.Coordinator, owners: List[support.LedgerOwner]) {
+    assert(coordinator.current_generation(c) == w.generation)
+    assert(coordinator.commits_published(c) == w.commits)
+    assert(coordinator.aborts_published(c) == w.aborts)
+    for i in 0u64 .. list.len(owners) {
+        assert(owner.writer_no_old_commit_after_publish(owners[i]))
+        if owner.stage(owners[i]) != Stopped {
+            let state = option.unwrap(owner.active_state(owners[i]))
+            assert(owner.generation(owners[i]) == w.members[i].generation)
+            assert(state.gen_tag == w.members[i].version)
+            assert(state.total == w.members[i].total && state.items == w.members[i].items)
+        }
+    }
+}
+
+// Lets every message arrive and every owner finish. A group must always get through.
+fn settle(mut w: Model, mut c: coordinator.Coordinator, mut owners: List[support.LedgerOwner]) {
+    for _ in 0u64 .. 8 {
+        for i in 0u64 .. list.len(owners) {
+            for k in 0u64 .. list.len(w.members[i].calls) {
+                if w.members[i].calls[k].fate == Live {
+                    cancel(mut w.members[i], mut owners[i], k)
+                }
+                if w.members[i].calls[k].fate == Unsettled {
+                    drain(mut w.members[i], mut owners[i])
+                    write(mut w.members[i], mut owners[i], k, 1)
+                }
+            }
+            drain(mut w.members[i], mut owners[i])
+            if owner.stage(owners[i]) == Stopped && w.decision != Pending {
+                let (g, v) = (w.generation, w.version)
+                recover(mut w, mut owners[i], i, g, v)
+            }
+            advance(mut w, mut owners[i], i, false)
+        }
+        for k in 0u64 .. list.len(w.letters) {
+            if !w.letters[k].delivered {
+                deliver(mut w, mut c, k)
+            }
+        }
+        check(w, c, owners)
+    }
+    assert(w.decision == Idle || everyone(w.acks))
+}
+
+fn lifecycle(seed: u64) {
+    let mut g = seed
+    let size = 2 + below(mut g, 2)
+    let first = code_handle.digest(handle(1))
+    let mut c = result
+        .unwrap(coordinator.new(b"generated", int.narrow(size), 1, first, support.default_bounds()))
+    let mut owners: List[support.LedgerOwner] = list.new()
+    let mut w = Model(
+        members: list.new(),
+        letters: list.new(),
+        generation: 1,
+        version: 1,
+        attempt: 0,
+        target: 1,
+        order: None,
+        decision: Idle,
+        votes: list.new(),
+        acks: list.new(),
+        commits: 0,
+        aborts: 0,
+    )
+    for i in 0u64 .. size {
+        let slot = result.unwrap(coordinator.take_member_slot(mut c, int.narrow(i)))
+        let state = support.initial_state(i)
+        list.push(mut owners, support.new_owner(take slot, handle(1), first, state))
+        let member = Member(
+            total: i,
+            items: 0,
+            generation: 1,
+            version: 1,
+            voted: 0,
+            calls: list.new(),
+        )
+        list.push(mut w.members, take member)
+        list.push(mut w.votes, false)
+        list.push(mut w.acks, false)
+    }
+    for _ in 0u64 .. 1000 {
+        let i = below(mut g, size)
+        let calls = list.len(w.members[i].calls)
+        let recent = if calls > 6 {
+            calls - 6
+        } else {
+            0
+        }
+        match below(mut g, 28) {
+            0 ..= 3 => admit(mut w.members[i], mut owners[i], below(mut g, 90)),
+            4 ..= 6 => if calls > 0 {
+                let at = recent + below(mut g, calls - recent)
+                finish(mut w.members[i], mut owners[i], at, 1 + below(mut g, 3))
+            },
+            7 => if calls > 0 {
+                let at = below(mut g, calls)
+                cancel(mut w.members[i], mut owners[i], at)
+            },
+            8 ..= 11 => if calls > 0 {
+                let at = if below(mut g, 2) == 0 {
+                    oldest_unsettled(w.members[i])
+                } else {
+                    recent + below(mut g, calls - recent)
+                }
+                write(mut w.members[i], mut owners[i], at, below(mut g, 4))
+            },
+            12 => drain(mut w.members[i], mut owners[i]),
+            13 => begin(mut w, mut c, 1 + below(mut g, 3)),
+            14 ..= 20 => {
+                let refuse = below(mut g, 60) == 0
+                advance(mut w, mut owners[i], i, refuse)
+            },
+            21 ..= 25 => if list.len(w.letters) > 0 {
+                let n = list.len(w.letters)
+                let back = below(
+                    mut g,
+                    if n < 8 {
+                        n
+                    } else {
+                        8
+                    },
+                )
+                deliver(mut w, mut c, n - 1 - back)
+            },
+            26 => if below(mut g, 10) == 0 {
+                lose(mut w, mut owners[i], i)
+            } else if w.decision == Pending && below(mut g, 12) == 0 {
+                let _ = result.unwrap(coordinator.abort_pending(mut c, CoordinatorCancelled))
+                w.decision = Aborted
+                w.aborts += 1
+            },
+            _ => {
+                let (g1, v1) = if below(mut g, 2) == 0 {
+                    (w.generation, w.version)
+                } else {
+                    (w.generation - below(mut g, 2), 1 + below(mut g, 3))
+                }
+                recover(mut w, mut owners[i], i, g1, v1)
+            },
+        }
+        check(w, c, owners)
+    }
+    settle(mut w, mut c, mut owners)
+    let before = w.generation
+    begin(mut w, mut c, 1 + seed % 3)
+    settle(mut w, mut c, mut owners)
+    assert(w.generation == before + 1)
+    for i in 0u64 .. size {
+        let m = view w.members[i]
+        let mut sum = i
+        for call in m.calls {
+            assert(call.fate == Settled || call.fate == Cancelled)
+            if call.fate == Settled {
+                sum += priced(call.version, call.input)
+            }
+        }
+        assert(owner.stage(owners[i]) == Serving && m.generation == w.generation)
+        assert(sum == m.total)
+    }
+}
+
+@test
+fn generated_lifecycles_keep_every_ledger_exact_and_always_finish() -> Result[(), ()] {
+    for seed in 0u64 .. 200 {
+        lifecycle(seed)
+    }
+    Ok(())
+}

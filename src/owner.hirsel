@@ -65,6 +65,7 @@ pub opaque resource type Owner[H, S, O] {
     active_digest: Inline[u8, 32],
     active_state: Option[S],
     staged_attempt: Option[u64],
+    observed_attempt: u64,
     staged_target_gen: u64,
     staged_digest: Inline[u8, 32],
     staged_handle: Option[H],
@@ -118,6 +119,7 @@ pub fn new[H, S, O](
         active_digest: initial_digest,
         active_state: Some(take initial_state),
         staged_attempt: None,
+        observed_attempt: 0,
         staged_target_gen: initial_generation,
         staged_digest: initial_digest,
         staged_handle: None,
@@ -654,6 +656,46 @@ pub fn settle_and_migrate[H, S, O](
     Ok(types.mint_vote_ready(gid, owner_id, attempt, target_digest, frozen_ver))
 }
 
+// The coordinator waits for every member's release. A member that refused before staging, or was
+// recovered before it acknowledged, serves the decided generation already and only owes the ack.
+fn observe_unstaged[H, S, O](
+    mut o: Owner[H, S, O],
+    snap: types.EpochSnapshot,
+) -> types.DecisionObservation {
+    if snap.attempt == o.observed_attempt || snap.generation != o.generation {
+        return StillUndecided
+    }
+    match snap.decision {
+        Committed => {
+            o.observed_attempt = snap.attempt
+            AppliedCommit(
+                generation: o.generation,
+                ack: types.mint_release_ack(
+                    o.group_id,
+                    o.owner_id,
+                    snap.attempt,
+                    o.generation,
+                    ResumedNew,
+                ),
+            )
+        },
+        Aborted => {
+            o.observed_attempt = snap.attempt
+            AppliedAbort(
+                generation: o.generation,
+                ack: types.mint_release_ack(
+                    o.group_id,
+                    o.owner_id,
+                    snap.attempt,
+                    o.generation,
+                    KeptOld,
+                ),
+            )
+        },
+        _ => StillUndecided,
+    }
+}
+
 // Phase 5 (Observe decision & resume):
 // - While coordinator decision is still Pending/Idle (or missing): returns
 //   `StillUndecided` and remains strictly closed.
@@ -665,17 +707,19 @@ pub fn settle_and_migrate[H, S, O](
 // - On `Aborted`: drops staged handle/state, preserves old handle/state/gen,
 //   unseals staging and reopens old intake, and returns
 //   `AppliedAbort(old_gen, ack)`.
+// - An owner with no staged candidate gets the same answers once per decided
+//   attempt, so a refusal at Prepare or an early recovery is released too.
 pub fn observe_decision[H, S, O](
     mut o: Owner[H, S, O],
 ) -> Result[types.DecisionObservation, types.OwnerError] {
     if o.stage == Stopped {
         return Error(WrongStage)
     }
+    let snap = posted.read(o.epoch_reader)
     let attempt = match o.staged_attempt {
         Some(a) => a,
-        None => return Ok(StillUndecided),
+        None => return Ok(observe_unstaged(mut o, snap.value)),
     }
-    let snap = posted.read(o.epoch_reader)
     if snap.value.group_id != o.group_id || snap.value.attempt != attempt {
         return Ok(StillUndecided)
     }
@@ -710,6 +754,7 @@ pub fn observe_decision[H, S, O](
             o.active_digest = o.staged_digest
             o.generation = snap.value.generation
             o.staged_attempt = None
+            o.observed_attempt = attempt
             o.stage = Serving
             writer.advance_generation_floor(mut o.final_writer, o.generation)
             writer.set_staging_closed(mut o.final_writer, false)
@@ -728,6 +773,7 @@ pub fn observe_decision[H, S, O](
             let _ = replace(mut o.staged_handle, None)
             let _ = replace(mut o.migrated_state, None)
             o.staged_attempt = None
+            o.observed_attempt = attempt
             o.stage = Serving
             writer.set_staging_closed(mut o.final_writer, false)
             Ok(AppliedAbort(
@@ -794,7 +840,8 @@ pub fn mark_lost[H, S, O](mut o: Owner[H, S, O]) -> types.ControlMessage {
 
 // Recover a `Stopped` owner.
 // Strict invariant: recovery succeeds ONLY on the committed generation (with
-// matching digest and valid handle) while decision is not Pending. Any attempt
+// the digest last committed, even after a later abort, and a valid handle)
+// while decision is not Pending. Any attempt
 // to recover on an older generation returns `OldGenerationForbidden` and leaves
 // the owner `Stopped`.
 pub fn recover_stopped[H, S, O](
@@ -828,7 +875,7 @@ pub fn recover_stopped[H, S, O](
     if recovery_generation > floor {
         return Error(FutureGenerationForbidden(requested: recovery_generation, committed: floor))
     }
-    if snap.value.decision == Committed && handle_digest != snap.value.target_digest {
+    if handle_digest != snap.value.committed_digest {
         return Error(RecoveryDigestMismatch)
     }
     let byte_limit = o.bounds.migration_byte_limit

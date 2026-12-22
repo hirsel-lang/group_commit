@@ -35,6 +35,7 @@ jobs:
         hirsel.ai/group_commit@0/laws_commit_recovery/law_stale_duplicate_votes_and_ambiguity_closure
         hirsel.ai/group_commit@0/laws_concurrency_independent/law_independent_replacement_coexists_with_stalled_group
         hirsel.ai/group_commit@0/laws_concurrency_independent/law_unrelated_unit_progress_during_stalled_group_cutover
+        hirsel.ai/group_commit@0/laws_generated/generated_lifecycles_keep_every_ledger_exact_and_always_finish
         hirsel.ai/group_commit@0/laws_intake_settlement/law_adversarial_bound_writer_prevents_substitution_and_late_staging
         hirsel.ai/group_commit@0/laws_intake_settlement/law_adversarial_live_ticket_double_use_and_cross_owner_refusal
         hirsel.ai/group_commit@0/laws_intake_settlement/law_bounded_consumable_output_cycles_above_capacity_and_backpressure
@@ -42,7 +43,7 @@ jobs:
         hirsel.ai/group_commit@0/laws_intake_settlement/law_late_intake_bounded_wait_queue_and_post_commit_drain
         hirsel.ai/group_commit@0/laws_intake_settlement/law_late_intake_retryable_refusal_after_close_and_ready
         hirsel.ai/group_commit@0/laws_intake_settlement/law_partial_output_must_complete_or_enter_recovery_before_commit
-      floors: '{". --grant Tasks --grant Stdout":18}'
+      floors: '{". --grant Tasks --grant Stdout":19}'
       corpus: |-
         . --grant Tasks --grant Stdout
       corpus-required: |-
@@ -57,6 +58,7 @@ jobs:
         hirsel.ai/group_commit@0/laws_commit_recovery/law_stale_duplicate_votes_and_ambiguity_closure
         hirsel.ai/group_commit@0/laws_concurrency_independent/law_independent_replacement_coexists_with_stalled_group
         hirsel.ai/group_commit@0/laws_concurrency_independent/law_unrelated_unit_progress_during_stalled_group_cutover
+        hirsel.ai/group_commit@0/laws_generated/generated_lifecycles_keep_every_ledger_exact_and_always_finish
         hirsel.ai/group_commit@0/laws_intake_settlement/law_adversarial_bound_writer_prevents_substitution_and_late_staging
         hirsel.ai/group_commit@0/laws_intake_settlement/law_adversarial_live_ticket_double_use_and_cross_owner_refusal
         hirsel.ai/group_commit@0/laws_intake_settlement/law_bounded_consumable_output_cycles_above_capacity_and_backpressure
@@ -64,4 +66,4 @@ jobs:
         hirsel.ai/group_commit@0/laws_intake_settlement/law_late_intake_bounded_wait_queue_and_post_commit_drain
         hirsel.ai/group_commit@0/laws_intake_settlement/law_late_intake_retryable_refusal_after_close_and_ready
         hirsel.ai/group_commit@0/laws_intake_settlement/law_partial_output_must_complete_or_enter_recovery_before_commit
-      corpus-floors: '{". --grant Tasks --grant Stdout":18}'
+      corpus-floors: '{". --grant Tasks --grant Stdout":19}'
