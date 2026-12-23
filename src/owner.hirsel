@@ -186,15 +186,16 @@ pub fn has_retired[H, S, O](o: Owner[H, S, O]) -> bool noalloc {
 }
 
 pub fn active_handle[H, S, O](o: Owner[H, S, O]) -> Option[View[H]] in o noalloc {
-    match o.active_handle {
-        Some(h) => Some(h),
-        None => None,
-    }
+    lend(o.active_handle)
 }
 
 pub fn active_state[H, S, O](o: Owner[H, S, O]) -> Option[View[S]] in o noalloc {
-    match o.active_state {
-        Some(s) => Some(s),
+    lend(o.active_state)
+}
+
+fn lend[T](held: Option[T]) -> Option[View[T]] in held noalloc {
+    match held {
+        Some(x) => Some(x),
         None => None,
     }
 }
