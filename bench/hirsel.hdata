@@ -10,12 +10,7 @@ pkg_v1.Package(
     dependencies: [
         (
             "group_commit",
-            Path(
-                package: "hirsel.ai/group_commit",
-                major: 0,
-                path: "../group_commit",
-                authority: [],
-            ),
+            Path(package: "hirsel.ai/group_commit", major: 0, path: "..", authority: []),
         ),
     ],
     program: Some(Program(module: Some("main"), grants: Some([Stdout, Clock, Args]))),

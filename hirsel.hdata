@@ -1,27 +1,32 @@
-pkg_v1.Package(
-    name: "hirsel.ai/group_commit",
-    version: "0.1.0",
-    min_hirsel: "0.5.1",
-    description: Some("Coordinated owner-local replacement for a fixed group in one process over existing Hirsel primitives."),
-    charge: ChargeV1,
-    sources: [
-        ("src/types.hirsel", "types"),
-        ("src/writer.hirsel", "writer"),
-        ("src/coordinator.hirsel", "coordinator"),
-        ("src/owner.hirsel", "owner"),
-        ("src/code_handle.hirsel", "code_handle"),
-    ],
-    dependencies: [],
-    tests: Some(Tests(
+pkg_v1.Workspace(
+    members: ["bench"],
+    root_package: Some(Package(
+        name: "hirsel.ai/group_commit",
+        version: "0.1.0",
+        min_hirsel: "0.5.1",
+        description: Some(
+            "Coordinated owner-local replacement for a fixed group in one process over existing Hirsel primitives.",
+        ),
+        charge: ChargeV1,
         sources: [
-            ("tests/support.hirsel", "support"),
-            ("tests/laws_intake_settlement.hirsel", "laws_intake_settlement"),
-            ("tests/laws_commit_recovery.hirsel", "laws_commit_recovery"),
-            ("tests/laws_generated.hirsel", "laws_generated"),
-            ("tests/laws_concurrency_independent.hirsel", "laws_concurrency_independent"),
+            ("src/types.hirsel", "types"),
+            ("src/writer.hirsel", "writer"),
+            ("src/coordinator.hirsel", "coordinator"),
+            ("src/owner.hirsel", "owner"),
+            ("src/code_handle.hirsel", "code_handle"),
         ],
-        root_limit: Some(67108864),
-        grants: [Tasks, Stdout],
-        runs: [],
+        dependencies: [],
+        tests: Some(Tests(
+            sources: [
+                ("tests/support.hirsel", "support"),
+                ("tests/laws_intake_settlement.hirsel", "laws_intake_settlement"),
+                ("tests/laws_commit_recovery.hirsel", "laws_commit_recovery"),
+                ("tests/laws_generated.hirsel", "laws_generated"),
+                ("tests/laws_concurrency_independent.hirsel", "laws_concurrency_independent"),
+            ],
+            root_limit: Some(67108864),
+            grants: [Tasks, Stdout],
+            runs: [],
+        )),
     )),
 )
