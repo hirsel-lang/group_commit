@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   laws:
-    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@cb2721d8d03a49262cef300103c831ff777bc34f
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@79bf030ff07a72d66a5e2ed36da9f0a12d001a9c
     with:
       seed: bootstrap-f6e2ac89
       seed-sha256: 2f310795e2eb3fce91500b24ed748910ea4832680ce69d81d5a9fe9891bf8eb1
@@ -47,26 +47,3 @@ jobs:
         hirsel.ai/group_commit@0/laws_intake_settlement/law_late_intake_retryable_refusal_after_close_and_ready
         hirsel.ai/group_commit@0/laws_intake_settlement/law_partial_output_must_complete_or_enter_recovery_before_commit
       floors: '{". --grant Tasks --grant Stdout":19}'
-      corpus: |-
-        . --grant Tasks --grant Stdout
-      corpus-required: |-
-        hirsel.ai/group_commit@0/laws_commit_recovery/quorum_release_traces
-        hirsel.ai/group_commit@0/laws_commit_recovery/law_adversarial_identical_label_coordinators_and_unique_member_slots
-        hirsel.ai/group_commit@0/laws_commit_recovery/law_adversarial_opaque_control_tokens_prevent_premature_commit_and_release
-        hirsel.ai/group_commit@0/laws_commit_recovery/law_adversarial_release_certificate_and_stay_stopped_release
-        hirsel.ai/group_commit@0/laws_commit_recovery/law_failed_migration_modes_abort_cleanly_and_keep_old_state
-        hirsel.ai/group_commit@0/laws_commit_recovery/law_loss_after_commit_recovers_only_on_committed_generation
-        hirsel.ai/group_commit@0/laws_commit_recovery/law_prepare_validation_and_activate_refusals_leave_serving_handle_intact
-        hirsel.ai/group_commit@0/laws_commit_recovery/law_reversal_uses_fresh_attempt_id_and_generation
-        hirsel.ai/group_commit@0/laws_commit_recovery/law_stale_duplicate_votes_and_ambiguity_closure
-        hirsel.ai/group_commit@0/laws_concurrency_independent/law_independent_replacement_coexists_with_stalled_group
-        hirsel.ai/group_commit@0/laws_concurrency_independent/law_unrelated_unit_progress_during_stalled_group_cutover
-        hirsel.ai/group_commit@0/laws_generated/generated_lifecycles_keep_every_ledger_exact_and_always_finish
-        hirsel.ai/group_commit@0/laws_intake_settlement/law_adversarial_bound_writer_prevents_substitution_and_late_staging
-        hirsel.ai/group_commit@0/laws_intake_settlement/law_adversarial_live_ticket_double_use_and_cross_owner_refusal
-        hirsel.ai/group_commit@0/laws_intake_settlement/law_bounded_consumable_output_cycles_above_capacity_and_backpressure
-        hirsel.ai/group_commit@0/laws_intake_settlement/law_delayed_effect_after_dequeue_blocks_settlement_until_final_commit
-        hirsel.ai/group_commit@0/laws_intake_settlement/law_late_intake_bounded_wait_queue_and_post_commit_drain
-        hirsel.ai/group_commit@0/laws_intake_settlement/law_late_intake_retryable_refusal_after_close_and_ready
-        hirsel.ai/group_commit@0/laws_intake_settlement/law_partial_output_must_complete_or_enter_recovery_before_commit
-      corpus-floors: '{". --grant Tasks --grant Stdout":19}'
