@@ -351,8 +351,7 @@ fn law_unrelated_unit_progress_during_stalled_group_cutover(tasks: Tasks) -> Res
 
     let slot0 = result.unwrap(coordinator.take_member_slot(mut coord, 0))
     let slot1 = result.unwrap(coordinator.take_member_slot(mut coord, 1))
-    let unit0 = result
-        .unwrap(task.spawn_unit(
+    let unit0 = task.spawn_unit(
         tasks,
         bytes 1048576,
         GroupUnitInit(
@@ -364,9 +363,8 @@ fn law_unrelated_unit_progress_during_stalled_group_cutover(tasks: Tasks) -> Res
             stalled_signal: conn.client(stalled_tx),
         ),
         group_owner_unit,
-    ))
-    let unit1 = result
-        .unwrap(task.spawn_unit(
+    )
+    let unit1 = task.spawn_unit(
         tasks,
         bytes 1048576,
         GroupUnitInit(
@@ -378,9 +376,8 @@ fn law_unrelated_unit_progress_during_stalled_group_cutover(tasks: Tasks) -> Res
             stalled_signal: take stalled_tx,
         ),
         group_owner_unit,
-    ))
-    let unrelated = result
-        .unwrap(task.spawn_unit(
+    )
+    let unrelated = task.spawn_unit(
         tasks,
         bytes 1048576,
         UnrelatedInit(
@@ -390,7 +387,7 @@ fn law_unrelated_unit_progress_during_stalled_group_cutover(tasks: Tasks) -> Res
             step_limit: bounds.step_step_limit,
         ),
         unrelated_worker_unit,
-    ))
+    )
 
     let GroupUnitHandles(
         order_tx: ord0_tx,
