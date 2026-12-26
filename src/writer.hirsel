@@ -52,6 +52,7 @@ pub opaque resource type FinalWriter[O] {
     pending: List[PendingSlot[O]],
     committed: Deque[CommittedRecord[O]],
     recoveries: Deque[RecoveryRecord[O]],
+    active_pending: u64,
     total_committed: u64,
     total_recoveries: u64,
     total_aborted: u64,
@@ -79,6 +80,7 @@ pkg fn new_bound[O](
         pending: take pending,
         committed: take committed,
         recoveries: take recoveries,
+        active_pending: 0,
         total_committed: 0,
         total_recoveries: 0,
         total_aborted: 0,
@@ -111,14 +113,7 @@ pub fn pending_slots_allocated[O](w: FinalWriter[O]) -> u64 noalloc {
 }
 
 pub fn active_pending_count[O](w: FinalWriter[O]) -> u64 noalloc {
-    let mut n: u64 = 0
-    let len = list.len(w.pending)
-    for i in 0u64 .. len {
-        if !stage_is_settled(w.pending[i].stage) {
-            n += 1
-        }
-    }
-    n
+    w.active_pending
 }
 
 pub fn committed_buffered[O](w: FinalWriter[O]) -> u64 noalloc {
@@ -243,6 +238,7 @@ pkg fn stage_effect[O](
             list.push(mut w.pending, take entry)
         },
     }
+    w.active_pending += 1
     Ok(())
 }
 
@@ -315,6 +311,7 @@ pub fn write_partial[O](
         None => return Error(AlreadySettled(effect_id)),
     }
     w.pending[idx].stage = CommittedLocal
+    w.active_pending -= 1
     w.total_committed += 1
     if gen < pub_gen {
         w.old_commits_after_publish += 1
@@ -364,12 +361,14 @@ pub fn abort_before_commit[O](
         Queued => {
             let _ = replace(mut w.pending[idx].payload, None)
             w.pending[idx].stage = AbortedBeforeCommit
+            w.active_pending -= 1
             w.total_aborted += 1
             Ok(())
         },
         Dequeued => {
             let _ = replace(mut w.pending[idx].payload, None)
             w.pending[idx].stage = AbortedBeforeCommit
+            w.active_pending -= 1
             w.total_aborted += 1
             Ok(())
         },
@@ -408,6 +407,7 @@ pub fn enter_recovery[O](
         None => return Error(AlreadySettled(effect_id)),
     }
     w.pending[idx].stage = EnteredRecovery
+    w.active_pending -= 1
     w.total_recoveries += 1
     deque.push_back(
         mut w.recoveries,

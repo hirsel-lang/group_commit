@@ -678,6 +678,67 @@ fn law_reversal_uses_fresh_attempt_id_and_generation() -> Result[(), ()] {
     Ok(())
 }
 
+// Vote and release stamps are reusable across completed attempts. A stale
+// stamp from attempt one must not reject the first vote or release of attempt
+// two as a duplicate.
+@test
+fn law_seen_generation_stamps_reuse_after_release() -> Result[(), ()] {
+    let bounds = support.default_bounds()
+    let v1 = support.make_v1()
+    let d1 = code_handle.digest(v1)
+    let v2 = support.make_v2()
+    let d2 = code_handle.digest(v2)
+    let v3 = support.make_v3()
+    let d3 = code_handle.digest(v3)
+    let mut coord = result.unwrap(coordinator.new(b"grp-stamp-reuse", 1, 1, d1, bounds))
+    let mut o = support.new_owner(
+        result.unwrap(coordinator.take_member_slot(mut coord, 0)),
+        take v1,
+        d1,
+        support.initial_state(0),
+    )
+
+    let ord1 = result.unwrap(coordinator.begin_attempt(mut coord, d2))
+    result.unwrap(owner.stage_candidate(mut o, ord1, take v2, d2, support.accept_code))
+    result.unwrap(owner.close_intake(mut o))
+    let vote1 = result.unwrap(owner.settle_and_migrate(mut o, support.migrate_to_v2))
+    match coordinator.apply_vote(mut coord, vote1) {
+        QuorumCommitted(generation: 2, version: _) => (),
+        _ => fail("expected first commit"),
+    }
+    let ack1 = match result.unwrap(owner.observe_decision(mut o)) {
+        AppliedCommit(generation: 2, ack: a) => a,
+        _ => fail("expected first commit observation"),
+    }
+    let cert1 = match coordinator.apply_release_ack(mut coord, ack1) {
+        AllReleased(cert: c) => c,
+        _ => fail("expected first release"),
+    }
+    assert(result.unwrap(owner.reclaim_retired(mut o, cert1)))
+
+    let ord2 = result.unwrap(coordinator.begin_attempt(mut coord, d3))
+    assert(ord2.attempt == 2 && ord2.target_generation == 3)
+    result.unwrap(owner.stage_candidate(mut o, ord2, take v3, d3, support.accept_code))
+    result.unwrap(owner.close_intake(mut o))
+    let vote2 = result.unwrap(owner.settle_and_migrate(mut o, support.migrate_to_v3))
+    match coordinator.apply_vote(mut coord, vote2) {
+        QuorumCommitted(generation: 3, version: _) => (),
+        _ => fail("expected second commit after stamp reuse"),
+    }
+    let ack2 = match result.unwrap(owner.observe_decision(mut o)) {
+        AppliedCommit(generation: 3, ack: a) => a,
+        _ => fail("expected second commit observation"),
+    }
+    match coordinator.apply_release_ack(mut coord, ack2) {
+        AllReleased(cert: cert2) => {
+            assert(coordinator.cert_attempt(cert2) == 2)
+            assert(result.unwrap(owner.reclaim_retired(mut o, cert2)))
+        },
+        _ => fail("expected second release after stamp reuse"),
+    }
+    Ok(())
+}
+
 // Stale votes, duplicate votes, digest mismatches, wrong group, unknown
 // owners, post-commit abort attempts, and remaining strictly closed across
 // repeated undecided polls / timeouts.

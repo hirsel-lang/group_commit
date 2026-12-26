@@ -770,3 +770,83 @@ fn law_bounded_consumable_output_cycles_above_capacity_and_backpressure() -> Res
     assert(final_st.total == 410 && final_st.items == 20)
     Ok(())
 }
+
+// The writer's active counter stays in lockstep with every unsettled effect,
+// including settled-slot reuse and the partial-output recovery path.
+@test
+fn law_active_pending_counter_parity_across_settlement_paths() -> Result[(), ()] {
+    let bounds = support.default_bounds()
+    let v1 = support.make_v1()
+    let digest = code_handle.digest(v1)
+    let mut coord = result.unwrap(coordinator.new(b"grp-active-counter", 1, 1, digest, bounds))
+    let mut o = support.new_owner(
+        result.unwrap(coordinator.take_member_slot(mut coord, 0)),
+        take v1,
+        digest,
+        support.initial_state(0),
+    )
+
+    let t0 = result.unwrap(owner.admit_work(mut o, false, 1))
+    let (
+        s0,
+        out0,
+    ) = result
+        .unwrap(code_handle.run_local_step(o, 1u64, bounds.step_byte_limit, bounds.step_step_limit))
+    result.unwrap(owner.finish_call_and_stage_output(mut o, t0, s0, out0, 40))
+    assert(owner.writer_active_pending_count(o) == 1)
+    result.unwrap(owner.writer_abort_before_commit(mut o, owner.ticket_effect_id(t0)))
+    assert(owner.writer_active_pending_count(o) == 0)
+
+    let t1 = result.unwrap(owner.admit_work(mut o, false, 2))
+    let (
+        s1,
+        out1,
+    ) = result
+        .unwrap(code_handle.run_local_step(o, 2u64, bounds.step_byte_limit, bounds.step_step_limit))
+    result.unwrap(owner.finish_call_and_stage_output(mut o, t1, s1, out1, 40))
+    let e1 = owner.ticket_effect_id(t1)
+    result.unwrap(owner.writer_mark_dequeued(mut o, e1))
+    let _ = result.unwrap(owner.writer_write_partial(mut o, e1, 10))
+    assert(owner.writer_active_pending_count(o) == 1)
+    result.unwrap(owner.writer_enter_recovery(mut o, e1, "counter parity"))
+    assert(owner.writer_active_pending_count(o) == 0)
+    let _ = option.unwrap(owner.writer_take_recovery(mut o))
+
+    let t2 = result.unwrap(owner.admit_work(mut o, false, 3))
+    let (
+        s2,
+        out2,
+    ) = result
+        .unwrap(code_handle.run_local_step(o, 3u64, bounds.step_byte_limit, bounds.step_step_limit))
+    result.unwrap(owner.finish_call_and_stage_output(mut o, t2, s2, out2, 40))
+    assert(owner.writer_active_pending_count(o) == 1)
+    result.unwrap(owner.writer_commit_local(mut o, owner.ticket_effect_id(t2)))
+    assert(owner.writer_active_pending_count(o) == 0)
+    let _ = option.unwrap(owner.writer_take_committed(mut o))
+    Ok(())
+}
+
+// Fixed-width digest inputs are copied exactly, including both edge bytes,
+// and ignored revision bytes cannot affect a digest when has_revision is false.
+@test
+fn law_digest_byte_exactness_and_revision_presence() -> Result[(), ()] {
+    let mut first_last: Inline[u8, 32] = [0u8; 32]
+    first_last[0] = 1u8
+    first_last[31] = 255u8
+    let mut revision: Bytes = list.with_capacity(32)
+    let _ = bytebuf.append_inline(mut revision, first_last, 0, 32)
+    let same = types.compute_target_digest(b"tag", b"identity", true, revision)
+    let same_again = types.compute_target_digest(b"tag", b"identity", true, revision)
+    assert(same == same_again)
+
+    let mut changed_last = first_last
+    changed_last[31] = 254u8
+    let mut changed_revision: Bytes = list.with_capacity(32)
+    let _ = bytebuf.append_inline(mut changed_revision, changed_last, 0, 32)
+    assert(same != types.compute_target_digest(b"tag", b"identity", true, changed_revision))
+
+    let no_revision = types.compute_target_digest(b"tag", b"identity", false, b"ignored-a")
+    let no_revision_again = types.compute_target_digest(b"tag", b"identity", false, b"ignored-b")
+    assert(no_revision == no_revision_again)
+    Ok(())
+}

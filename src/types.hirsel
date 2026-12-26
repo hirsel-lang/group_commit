@@ -291,6 +291,7 @@ pub type CoordError: key + shareable + cross =
     | MemberSlotAlreadyIssued(u32)
     | AttemptAlreadyActive
     | AwaitingReleaseAcks
+    | EpochExhausted
     | NoPendingAttempt
     | AlreadyCommitted
     | CapacityExhausted(u64)
@@ -410,9 +411,7 @@ pub fn abort_reason_from_stage(err: StageError) -> AbortReason noalloc {
 }
 
 fn push_digest_bytes(mut buf: Bytes, d: Inline[u8, 32]) {
-    for i in 0u64 .. 32 {
-        list.push(mut buf, d[i])
-    }
+    let _ = bytebuf.append_inline(mut buf, d, 0, 32)
 }
 
 // Compute a deterministic 32-byte label digest over group metadata.

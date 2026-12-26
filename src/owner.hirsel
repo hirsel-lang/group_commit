@@ -289,6 +289,10 @@ pub fn writer_pending_slots_allocated[H, S, O](o: Owner[H, S, O]) -> u64 noalloc
     writer.pending_slots_allocated(o.final_writer)
 }
 
+pub fn writer_active_pending_count[H, S, O](o: Owner[H, S, O]) -> u64 noalloc {
+    writer.active_pending_count(o.final_writer)
+}
+
 pub fn writer_is_staging_closed[H, S, O](o: Owner[H, S, O]) -> bool noalloc {
     writer.is_staging_closed(o.final_writer)
 }

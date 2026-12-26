@@ -100,6 +100,8 @@ pub type ReleaseStatus: key + shareable + cross =
     | GenerationMismatch
     | UnexpectedControlKind
 
+const MAX_U64: u64 = 18446744073709551615
+
 type CoordPhase: key + shareable + cross = Idle | Pending | AwaitingRelease(committed: bool)
 
 pub opaque resource type Coordinator {
@@ -113,9 +115,9 @@ pub opaque resource type Coordinator {
     committed_digest: Inline[u8, 32],
     phase: CoordPhase,
     slot_issued: List[bool],
-    votes_seen: List[bool],
+    votes_seen: List[u64],
     ready_count: u32,
-    release_seen: List[bool],
+    release_seen: List[u64],
     release_count: u32,
     last_release_cert: Option[ReleaseCertificate],
     commits_published: u64,
@@ -151,12 +153,12 @@ pub fn new(
     let (pub_handle, rdr_handle) = posted.new(take first)
     let n: u64 = int.widen(member_count)
     let mut slot_issued: List[bool] = list.with_capacity(n)
-    let mut votes_seen: List[bool] = list.with_capacity(n)
-    let mut release_seen: List[bool] = list.with_capacity(n)
+    let mut votes_seen: List[u64] = list.with_capacity(n)
+    let mut release_seen: List[u64] = list.with_capacity(n)
     for _ in 0u64 .. n {
         list.push(mut slot_issued, false)
-        list.push(mut votes_seen, false)
-        list.push(mut release_seen, false)
+        list.push(mut votes_seen, 0u64)
+        list.push(mut release_seen, 0u64)
     }
     match Coordinator(
         group_id: gid,
@@ -275,13 +277,6 @@ pub fn snapshot(c: Coordinator) -> posted.Posted[types.EpochSnapshot] noalloc {
     posted.read(c.master_reader)
 }
 
-fn reset_flags(mut flags: List[bool]) noalloc {
-    let len = list.len(flags)
-    for i in 0u64 .. len {
-        let _ = list.set(mut flags, i, false)
-    }
-}
-
 // Start a new coordinated replacement attempt with a strictly fresh attempt ID.
 // Refuses while an attempt is still Pending or AwaitingRelease.
 pub fn begin_attempt(
@@ -293,6 +288,9 @@ pub fn begin_attempt(
         AwaitingRelease(committed: _) => return Error(AwaitingReleaseAcks),
         Idle => (),
     }
+    if c.attempt == MAX_U64 || c.generation == MAX_U64 {
+        return Error(EpochExhausted)
+    }
     let next_attempt = c.attempt + 1
     let next_gen = c.generation + 1
     c.attempt = next_attempt
@@ -301,8 +299,6 @@ pub fn begin_attempt(
     c.phase = Pending
     c.ready_count = 0
     c.release_count = 0
-    reset_flags(mut c.votes_seen)
-    reset_flags(mut c.release_seen)
     let pending_snap = types.EpochSnapshot(
         group_id: c.group_id,
         generation: c.generation,
@@ -355,10 +351,10 @@ pub fn apply_vote(mut c: Coordinator, msg: types.ControlMessage) -> types.VoteSt
                 return DigestMismatch
             }
             let idx: u64 = int.widen(owner)
-            if c.votes_seen[idx] {
+            if c.votes_seen[idx] == c.attempt {
                 return DuplicateVote
             }
-            let _ = list.set(mut c.votes_seen, idx, true)
+            let _ = list.set(mut c.votes_seen, idx, c.attempt)
             c.ready_count += 1
             if c.ready_count == c.member_count {
                 c.generation = c.target_generation
@@ -412,10 +408,10 @@ pub fn apply_vote(mut c: Coordinator, msg: types.ControlMessage) -> types.VoteSt
                 return DigestMismatch
             }
             let idx: u64 = int.widen(owner)
-            if c.votes_seen[idx] {
+            if c.votes_seen[idx] == c.attempt {
                 return DuplicateVote
             }
-            let _ = list.set(mut c.votes_seen, idx, true)
+            let _ = list.set(mut c.votes_seen, idx, c.attempt)
             c.phase = AwaitingRelease(committed: false)
             c.aborts_published += 1
             let aborted_snap = types.EpochSnapshot(
@@ -521,10 +517,10 @@ pub fn apply_release_ack(mut c: Coordinator, msg: types.ControlMessage) -> Relea
                 }
             }
             let idx: u64 = int.widen(owner)
-            if c.release_seen[idx] {
+            if c.release_seen[idx] == c.attempt {
                 return DuplicateAck
             }
-            let _ = list.set(mut c.release_seen, idx, true)
+            let _ = list.set(mut c.release_seen, idx, c.attempt)
             c.release_count += 1
             if c.release_count == c.member_count {
                 let done_attempt = c.attempt
