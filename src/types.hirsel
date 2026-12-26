@@ -76,6 +76,10 @@ pkg fn mint_group_id(
     GroupId(instance: unique.new(), label_digest: digest)
 }
 
+pkg fn same_group_id(a: GroupId, b: GroupId) -> bool noalloc {
+    a.instance == b.instance
+}
+
 pub fn group_label_digest(gid: GroupId) -> Inline[u8, 32] noalloc {
     gid.label_digest
 }
@@ -121,7 +125,7 @@ pub type PrepareOrder: key + shareable + cross {
 
 pub type ControlKind: key + shareable + cross = KindVoteReady | KindVoteRefuse | KindReleaseAck
 
-type ControlPayload: key + shareable + cross =
+pkg type ControlPayload: key + shareable + cross =
     ReadyPayload(
         group_id: GroupId,
         owner: u32,
@@ -203,6 +207,10 @@ pkg fn mint_release_ack(
             outcome: outcome,
         ),
     )
+}
+
+pkg fn control_payload(msg: ControlMessage) -> ControlPayload noalloc {
+    msg.payload
 }
 
 pub fn control_kind(msg: ControlMessage) -> ControlKind noalloc {
@@ -433,6 +441,29 @@ fn compute_label_digest(
     sha3.hash256(buf)
 }
 
+const DECISION_PREFIX_0: u64 = 0x6e6f697369636564
+
+const DECISION_PREFIX_1: u32 = 0x3a31762d
+
+fn copy_bytes_to_inline136(mut dst: Inline[u8, 136], at: u64, src: Bytes) noalloc {
+    let n = list.len(src)
+    let mut i = 0u64
+    while i + 16 <= n {
+        let v: Simd[u8, 16] = list.lanes(src, i)
+        inline.set_lanes(mut dst, at + i, v)
+        i += 16
+    }
+    if i + 8 <= n {
+        let w: u64 = list.word_le(src, i)
+        inline.set_word_le(mut dst, at + i, w)
+        i += 8
+    }
+    while i < n {
+        dst[at + i] = src[i]
+        i += 1
+    }
+}
+
 // Compute a deterministic 32-byte target digest over compatibility tag, code
 // identity bytes, and revision bytes (if present) using core SHA3-256.
 pub fn compute_target_digest(
@@ -446,11 +477,27 @@ pub fn compute_target_digest(
     } else {
         0u64
     }
-    let total = 24 + list.len(compat_tag) + list.len(identity) + rev_len
+    let compat_len = list.len(compat_tag)
+    let id_len = list.len(identity)
+    let total = 24 + compat_len + id_len + rev_len
+    if total <= 136 {
+        let mut buf: Inline[u8, 136] = [0u8; 136]
+        inline.set_word_le(mut buf, 0, compat_len)
+        copy_bytes_to_inline136(mut buf, 8, compat_tag)
+        let id_off = 8 + compat_len
+        inline.set_word_le(mut buf, id_off, id_len)
+        copy_bytes_to_inline136(mut buf, id_off + 8, identity)
+        let rev_off = id_off + 8 + id_len
+        inline.set_word_le(mut buf, rev_off, rev_len)
+        if has_revision {
+            copy_bytes_to_inline136(mut buf, rev_off + 8, revision)
+        }
+        return sha3.hash256(bytebuf.view_inline(buf, 0, total))
+    }
     let mut buf: Bytes = list.with_capacity(total)
-    list.put_word_le(mut buf, list.len(compat_tag))
+    list.put_word_le(mut buf, compat_len)
     list.append(mut buf, compat_tag)
-    list.put_word_le(mut buf, list.len(identity))
+    list.put_word_le(mut buf, id_len)
     list.append(mut buf, identity)
     list.put_word_le(mut buf, rev_len)
     if has_revision {
@@ -468,17 +515,23 @@ pub fn compute_decision_digest(
     target_digest: Inline[u8, 32],
     committed: bool,
 ) -> Inline[u8, 32] {
-    let mut buf: Bytes = list.with_capacity(96)
-    list.append(mut buf, b"decision-v1:")
-    push_digest_bytes(mut buf, group_id.label_digest)
-    list.put_word_le(mut buf, attempt)
-    list.put_word_le(mut buf, generation)
-    push_digest_bytes(mut buf, target_digest)
-    let tag: u8 = if committed {
+    let mut buf: Inline[u8, 93] = [0u8; 93]
+    inline.set_word_le(mut buf, 0, DECISION_PREFIX_0)
+    inline.set_word_le(mut buf, 8, DECISION_PREFIX_1)
+    let ld0: Simd[u8, 16] = inline.lanes(group_id.label_digest, 0)
+    let ld1: Simd[u8, 16] = inline.lanes(group_id.label_digest, 16)
+    inline.set_lanes(mut buf, 12, ld0)
+    inline.set_lanes(mut buf, 28, ld1)
+    inline.set_word_le(mut buf, 44, attempt)
+    inline.set_word_le(mut buf, 52, generation)
+    let td0: Simd[u8, 16] = inline.lanes(target_digest, 0)
+    let td1: Simd[u8, 16] = inline.lanes(target_digest, 16)
+    inline.set_lanes(mut buf, 60, td0)
+    inline.set_lanes(mut buf, 76, td1)
+    buf[92] = if committed {
         1u8
     } else {
         2u8
     }
-    list.push(mut buf, tag)
-    sha3.hash256(buf)
+    sha3.hash256(bytebuf.view_inline(buf, 0, 93))
 }

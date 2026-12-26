@@ -49,9 +49,10 @@ pub fn ticket_generation(t: AdmittedWork) -> u64 noalloc {
     t.generation
 }
 
-type LiveTicket: key + shareable + cross {
-    effect_id: u64,
-    generation: u64
+const LIVE_TICKET_FIB_MULT: u64 = 11400714819323198485
+
+fn live_ticket_home(effect_id: u64, shift: u32) -> u64 noalloc {
+    int.wrapping_shr(int.wrapping_mul(effect_id, LIVE_TICKET_FIB_MULT), shift)
 }
 
 pub opaque resource type Owner[H, S, O] {
@@ -73,9 +74,12 @@ pub opaque resource type Owner[H, S, O] {
     retired_handle: Option[H],
     retired_state: Option[S],
     retired_attempt: Option[u64],
-    retired_decision_digest: Inline[u8, 32],
+    retired_generation: u64,
     wait_queue: Deque[u64],
-    live_tickets: List[LiveTicket],
+    live_tickets: List[u64],
+    live_ticket_mask: u64,
+    live_ticket_shift: u32,
+    live_ticket_count: u64,
     next_effect_id: u64,
     epoch_reader: Reader[types.EpochSnapshot],
     final_writer: writer.FinalWriter[O],
@@ -107,7 +111,18 @@ pub fn new[H, S, O](
         Some(take writer_reader),
     )?
     let wait_q: Deque[u64] = deque.with_capacity(bounds.max_intake_queue)
-    let live_t: List[LiveTicket] = list.with_capacity(bounds.max_in_flight)
+    let doubled = match int.checked_mul(bounds.max_in_flight, 2u64) {
+        Some(v) => v,
+        None => return Error(ResourceCapacity(bounds.max_in_flight)),
+    }
+    let cap = match int.checked_next_power_of_two(doubled) {
+        Some(v) => v,
+        None => return Error(ResourceCapacity(bounds.max_in_flight)),
+    }
+    let mut live_t: List[u64] = list.with_capacity(cap)
+    list.fill(mut live_t, cap, 0u64)
+    let live_mask = cap - 1
+    let live_shift = 64u32 - option.unwrap_or(int.ilog2(cap), 0u32)
     match Owner(
         group_id: gid,
         owner_id: owner_id,
@@ -127,9 +142,12 @@ pub fn new[H, S, O](
         retired_handle: None,
         retired_state: None,
         retired_attempt: None,
-        retired_decision_digest: types.zero_digest(),
+        retired_generation: 0,
         wait_queue: take wait_q,
         live_tickets: take live_t,
+        live_ticket_mask: live_mask,
+        live_ticket_shift: live_shift,
+        live_ticket_count: 0,
         next_effect_id: 1,
         epoch_reader: take epoch_reader,
         final_writer: take bound_writer,
@@ -161,14 +179,16 @@ pub fn stage[H, S, O](o: Owner[H, S, O]) -> OwnerStage noalloc {
 }
 
 pub fn active_calls[H, S, O](o: Owner[H, S, O]) -> u64 noalloc {
-    list.len(o.live_tickets)
+    o.live_ticket_count
 }
 
 pub fn is_ticket_live[H, S, O](o: Owner[H, S, O], ticket: AdmittedWork) -> bool noalloc {
-    if ticket.group_id != o.group_id || ticket.owner_id != o.owner_id {
+    if !types.same_group_id(ticket.group_id, o.group_id)
+        || ticket.owner_id != o.owner_id
+        || ticket.generation != o.generation {
         return false
     }
-    match find_live_ticket_index(o, ticket.effect_id, ticket.generation) {
+    match find_live_ticket_index(o, ticket.effect_id) {
         Some(_) => true,
         None => false,
     }
@@ -319,26 +339,29 @@ fn causes_has_capacity(causes: Causes) -> bool noalloc {
     false
 }
 
-fn find_live_ticket_index[H, S, O](
-    o: Owner[H, S, O],
-    effect_id: u64,
-    generation: u64,
-) -> Option[u64] noalloc {
-    let len = list.len(o.live_tickets)
-    for i in 0u64 .. len {
-        let lt = o.live_tickets[i]
-        if lt.effect_id == effect_id && lt.generation == generation {
-            return Some(i)
-        }
+fn find_live_ticket_index[H, S, O](o: Owner[H, S, O], effect_id: u64) -> Option[u64] noalloc {
+    if o.live_ticket_count == 0 || effect_id == 0 {
+        return None
     }
-    None
+    let mask = o.live_ticket_mask
+    let mut idx = live_ticket_home(effect_id, o.live_ticket_shift)
+    loop {
+        let slot = o.live_tickets[idx]
+        if slot == effect_id {
+            return Some(idx)
+        }
+        if slot == 0 {
+            return None
+        }
+        idx = (idx + 1) & mask
+    }
 }
 
 fn validate_live_ticket[H, S, O](
     o: Owner[H, S, O],
     ticket: AdmittedWork,
 ) -> Result[u64, types.OwnerError] noalloc {
-    if ticket.group_id != o.group_id {
+    if !types.same_group_id(ticket.group_id, o.group_id) {
         return Error(TicketWrongGroup)
     }
     if ticket.owner_id != o.owner_id {
@@ -347,18 +370,37 @@ fn validate_live_ticket[H, S, O](
     if ticket.generation != o.generation {
         return Error(GenerationMismatch(expected: o.generation, got: ticket.generation))
     }
-    match find_live_ticket_index(o, ticket.effect_id, ticket.generation) {
+    match find_live_ticket_index(o, ticket.effect_id) {
         Some(idx) => Ok(idx),
         None => Error(TicketNotLive(ticket.effect_id)),
     }
 }
 
 fn consume_live_ticket_at[H, S, O](mut o: Owner[H, S, O], idx: u64) noalloc {
-    let last = list.len(o.live_tickets) - 1
-    if idx != last {
-        list.swap(mut o.live_tickets, idx, last)
+    o.live_ticket_count -= 1
+    if o.live_ticket_count == 0 {
+        let _ = list.set(mut o.live_tickets, idx, 0u64)
+        return ()
     }
-    let _ = list.pop(mut o.live_tickets)
+    let mask = o.live_ticket_mask
+    let shift = o.live_ticket_shift
+    let mut hole = idx
+    let mut cur = (hole + 1) & mask
+    loop {
+        let key = o.live_tickets[cur]
+        if key == 0 {
+            let _ = list.set(mut o.live_tickets, hole, 0u64)
+            return ()
+        }
+        let home = live_ticket_home(key, shift)
+        let dist_cur = int.wrapping_sub(cur, home) & mask
+        let dist_hole = int.wrapping_sub(hole, home) & mask
+        if dist_hole < dist_cur {
+            let _ = list.set(mut o.live_tickets, hole, key)
+            hole = cur
+        }
+        cur = (cur + 1) & mask
+    }
 }
 
 // Phase 1 (Prepare): stage and validate a private owner-local candidate handle
@@ -374,7 +416,7 @@ pub fn stage_candidate[H, S, O](
     if o.stage != Serving {
         return Error(NotServing)
     }
-    if order.group_id != o.group_id {
+    if !types.same_group_id(order.group_id, o.group_id) {
         return Error(WrongGroup)
     }
     if order.target_generation != o.generation + 1 {
@@ -444,7 +486,7 @@ pub fn close_intake[H, S, O](mut o: Owner[H, S, O]) -> Result[(), types.OwnerErr
         return Error(WrongStage)
     }
     o.stage = IntakeClosed
-    if list.len(o.live_tickets) == 0 {
+    if o.live_ticket_count == 0 {
         writer.set_staging_closed(mut o.final_writer, true)
     }
     Ok(())
@@ -483,15 +525,19 @@ pub fn admit_work[H, S, O](
         },
         _ => (),
     }
-    if list.len(o.live_tickets) >= o.bounds.max_in_flight {
+    if o.live_ticket_count >= o.bounds.max_in_flight {
         return Error(InFlightBoundExceeded)
     }
     let eid = o.next_effect_id
     o.next_effect_id += 1
     let gen = o.generation
-    if !list.push_within(mut o.live_tickets, LiveTicket(effect_id: eid, generation: gen)) {
-        return Error(InFlightBoundExceeded)
+    let mask = o.live_ticket_mask
+    let mut idx = live_ticket_home(eid, o.live_ticket_shift)
+    while o.live_tickets[idx] != 0 {
+        idx = (idx + 1) & mask
     }
+    let _ = list.set(mut o.live_tickets, idx, eid)
+    o.live_ticket_count += 1
     Ok(AdmittedWork(group_id: o.group_id, owner_id: o.owner_id, effect_id: eid, generation: gen))
 }
 
@@ -532,7 +578,7 @@ pub fn finish_call_and_stage_output[H, S, O](
     consume_live_ticket_at(mut o, idx)
     let _ = replace(mut o.active_state, Some(take next_state))
     o.state_version += 1
-    if o.stage == IntakeClosed && list.len(o.live_tickets) == 0 {
+    if o.stage == IntakeClosed && o.live_ticket_count == 0 {
         writer.set_staging_closed(mut o.final_writer, true)
     }
     Ok(())
@@ -551,7 +597,7 @@ pub fn finish_call_without_output[H, S, O](
     consume_live_ticket_at(mut o, idx)
     let _ = replace(mut o.active_state, Some(take next_state))
     o.state_version += 1
-    if o.stage == IntakeClosed && list.len(o.live_tickets) == 0 {
+    if o.stage == IntakeClosed && o.live_ticket_count == 0 {
         writer.set_staging_closed(mut o.final_writer, true)
     }
     Ok(())
@@ -565,7 +611,7 @@ pub fn abort_call[H, S, O](
 ) -> Result[(), types.OwnerError] noalloc {
     let idx = validate_live_ticket(o, ticket)?
     consume_live_ticket_at(mut o, idx)
-    if o.stage == IntakeClosed && list.len(o.live_tickets) == 0 {
+    if o.stage == IntakeClosed && o.live_ticket_count == 0 {
         writer.set_staging_closed(mut o.final_writer, true)
     }
     Ok(())
@@ -588,7 +634,7 @@ pub fn settle_and_migrate[H, S, O](
         Some(a) => a,
         None => return Error(WrongStage),
     }
-    let running = list.len(o.live_tickets)
+    let running = o.live_ticket_count
     if running > 0 {
         return Error(CallsStillRunning(running))
     }
@@ -725,7 +771,7 @@ pub fn observe_decision[H, S, O](
         Some(a) => a,
         None => return Ok(observe_unstaged(mut o, snap.value)),
     }
-    if snap.value.group_id != o.group_id || snap.value.attempt != attempt {
+    if !types.same_group_id(snap.value.group_id, o.group_id) || snap.value.attempt != attempt {
         return Ok(StillUndecided)
     }
     match snap.value.decision {
@@ -747,15 +793,8 @@ pub fn observe_decision[H, S, O](
             let old_state = replace(mut o.active_state, Some(take new_state))
             let _ = replace(mut o.retired_handle, take old_handle)
             let _ = replace(mut o.retired_state, take old_state)
-            let dec_digest = types.compute_decision_digest(
-                o.group_id,
-                attempt,
-                snap.value.generation,
-                snap.value.target_digest,
-                true,
-            )
             o.retired_attempt = Some(attempt)
-            o.retired_decision_digest = dec_digest
+            o.retired_generation = snap.value.generation
             o.active_digest = o.staged_digest
             o.generation = snap.value.generation
             o.staged_attempt = None
@@ -803,7 +842,10 @@ pub fn mark_lost[H, S, O](mut o: Owner[H, S, O]) -> types.ControlMessage {
     let _ = replace(mut o.active_state, None)
     let _ = replace(mut o.staged_handle, None)
     let _ = replace(mut o.migrated_state, None)
-    list.clear(mut o.live_tickets)
+    if o.live_ticket_count > 0 {
+        list.fill_slice(mut o.live_tickets, 0, list.len(o.live_tickets), 0u64)
+        o.live_ticket_count = 0
+    }
     writer.set_staging_closed(mut o.final_writer, true)
     let required_gen = if snap.value.generation > o.generation {
         snap.value.generation
@@ -932,21 +974,21 @@ pub fn reclaim_retired[H, S, O](
         Some(a) => a,
         None => return Ok(false),
     }
-    if coordinator.cert_group_id(cert) != o.group_id {
+    if !types.same_group_id(coordinator.cert_group_id(cert), o.group_id) {
         return Error(ReleaseWrongGroup)
     }
     let got_attempt = coordinator.cert_attempt(cert)
     if got_attempt != expected_attempt {
         return Error(ReleaseWrongAttempt(expected: expected_attempt, got: got_attempt))
     }
-    if coordinator.cert_decision_digest(cert) != o.retired_decision_digest {
+    if coordinator.cert_generation(cert) != o.retired_generation {
         return Error(ReleaseDigestMismatch)
     }
     let had_retired = has_retired(o)
     let _ = replace(mut o.retired_handle, None)
     let _ = replace(mut o.retired_state, None)
     o.retired_attempt = None
-    o.retired_decision_digest = types.zero_digest()
+    o.retired_generation = 0
     Ok(had_retired)
 }
 

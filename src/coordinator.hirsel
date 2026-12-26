@@ -323,16 +323,15 @@ pub fn begin_attempt(
 // Rejects wrong group, unknown owners, stale attempts, digest mismatches,
 // duplicates and post-decision messages without altering quorum or re-publishing.
 pub fn apply_vote(mut c: Coordinator, msg: types.ControlMessage) -> types.VoteStatus {
-    match types.control_kind(msg) {
-        KindVoteReady => {
-            let gid = types.control_group_id(msg)
-            let owner = types.control_owner(msg)
-            let att = types.control_attempt(msg)
-            let digest = match types.control_target_digest(msg) {
-                Some(d) => d,
-                None => return UnexpectedControlKind,
-            }
-            if gid != c.group_id {
+    match types.control_payload(msg) {
+        ReadyPayload(
+            group_id: gid,
+            owner: owner,
+            attempt: att,
+            target_digest: digest,
+            frozen_version: _,
+        ) => {
+            if !types.same_group_id(gid, c.group_id) {
                 return WrongGroup
             }
             if owner >= c.member_count {
@@ -377,19 +376,14 @@ pub fn apply_vote(mut c: Coordinator, msg: types.ControlMessage) -> types.VoteSt
             }
             Recorded(ready_count: c.ready_count, required: c.member_count)
         },
-        KindVoteRefuse => {
-            let gid = types.control_group_id(msg)
-            let owner = types.control_owner(msg)
-            let att = types.control_attempt(msg)
-            let digest = match types.control_target_digest(msg) {
-                Some(d) => d,
-                None => return UnexpectedControlKind,
-            }
-            let reason = match types.control_abort_reason(msg) {
-                Some(r) => r,
-                None => return UnexpectedControlKind,
-            }
-            if gid != c.group_id {
+        RefusePayload(
+            group_id: gid,
+            owner: owner,
+            attempt: att,
+            target_digest: digest,
+            reason: reason,
+        ) => {
+            if !types.same_group_id(gid, c.group_id) {
                 return WrongGroup
             }
             if owner >= c.member_count {
@@ -428,7 +422,7 @@ pub fn apply_vote(mut c: Coordinator, msg: types.ControlMessage) -> types.VoteSt
             let ver = posted.publish(c.publisher, shared.new(aborted_snap))
             RefusedAborted(reason: reason, version: ver)
         },
-        KindReleaseAck => UnexpectedControlKind,
+        ReleaseAckPayload(..) => UnexpectedControlKind,
     }
 }
 
@@ -465,20 +459,15 @@ pub fn abort_pending(
 // `ReleaseCertificate`, unlocks the attempt slot, and returns
 // `AllReleased(cert)`.
 pub fn apply_release_ack(mut c: Coordinator, msg: types.ControlMessage) -> ReleaseStatus {
-    match types.control_kind(msg) {
-        KindReleaseAck => {
-            let gid = types.control_group_id(msg)
-            let owner = types.control_owner(msg)
-            let att = types.control_attempt(msg)
-            let gen = match types.control_generation(msg) {
-                Some(g) => g,
-                None => return UnexpectedControlKind,
-            }
-            let outcome = match types.control_resume_outcome(msg) {
-                Some(out) => out,
-                None => return UnexpectedControlKind,
-            }
-            if gid != c.group_id {
+    match types.control_payload(msg) {
+        ReleaseAckPayload(
+            group_id: gid,
+            owner: owner,
+            attempt: att,
+            generation: gen,
+            outcome: outcome,
+        ) => {
+            if !types.same_group_id(gid, c.group_id) {
                 return WrongGroup
             }
             if owner >= c.member_count {
